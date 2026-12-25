@@ -25,13 +25,6 @@ records what that cost:
 
 The method is not the hard part. Remembering all of it, every time, is.
 
-## Fast local comparisons
-
-For three independent six-player seeds with two passes in opposite order, use
-`--seeds 7 --games 3 --interleaves 2 --seed-jobs 3`. Each worker measures
-one pair at a time. Shared CPU and memory bandwidth can skew these timings.
-Use a single worker for a final measurement or a ledger reading.
-
 ## What it does
 
 1. **Pairs.** Runs baseline and candidate alternately, seed by seed, so host
@@ -170,10 +163,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import time
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -549,56 +538,34 @@ def summarise(pairs: list[dict], seeds: list[int], interleaves: int,
     }
 
 
-def _measure_pair(seed: int, *, binaries: dict, opts: dict, interleave: int) -> tuple[dict, float]:
-    peak = load_average()
-    # Order flipped per seed, and again per interleave, so a drifting
-    # host does not land on one arm.
-    forward = (seed + interleave) % 2 == 0
-    order = ("baseline", "candidate") if forward else ("candidate", "baseline")
-    measured = {}
-    for arm in order:
-        elapsed, digest, played = run_once(binaries[arm], seed, opts)
-        measured[arm] = {"cpu": elapsed, "turns": played, "digest": digest}
-    return {
-        "seed": seed,
-        "interleave": interleave,
-        "baseline": measured["baseline"],
-        "candidate": measured["candidate"],
-        "agree": measured["baseline"]["digest"] == measured["candidate"]["digest"],
-        "delta_pct": pct(
-            measured["baseline"]["cpu"] / measured["baseline"]["turns"],
-            measured["candidate"]["cpu"] / measured["candidate"]["turns"]),
-    }, peak
-
-
 def compare(baseline: Path, candidate: Path, seeds: list[int], opts: dict,
-            interleaves: int = 1, seed_jobs: int = 1) -> dict:
-    """Keep both arms together and finish each pass before reversing order.
-
-    Each worker needs its own RUSAGE_CHILDREN counter. Threads would charge
-    a game for unrelated children that finished during its measurement.
-    """
+            interleaves: int = 1) -> dict:
+    """Alternate the arms seed by seed. Never all of A and then all of B."""
     binaries = {"baseline": baseline, "candidate": candidate}
     pairs: list[dict] = []
     load = {"start": load_average(), "peak": load_average(), "end": 0.0}
-    workers = min(seed_jobs, len(seeds))
-    with ProcessPoolExecutor(workers) if workers > 1 else nullcontext() as pool:
-        for interleave in range(max(1, interleaves)):
-            measure = partial(_measure_pair, binaries=binaries, opts=opts, interleave=interleave)
-            results = pool.map(measure, seeds) if pool else map(measure, seeds)
-            for pair, peak in results:
-                load["peak"] = max(load["peak"], peak)
-                pairs.append(pair)
-    # Both arms could drift together between passes. Compare each arm with
-    # its own first report too, before calling this a repeated measurement.
-    first = {}
-    for pair in pairs:
-        for arm in ("baseline", "candidate"):
-            key = (pair["seed"], arm)
-            digest = pair[arm]["digest"]
-            if first.setdefault(key, digest) != digest:
-                raise SystemExit(f"{arm} report changed on seed {pair['seed']} "
-                                 f"in pass {pair['interleave'] + 1}")
+    for interleave in range(max(1, interleaves)):
+        for seed in seeds:
+            # Order flipped per seed, and again per interleave, so a drifting
+            # host does not land on one arm.
+            forward = (seed + interleave) % 2 == 0
+            order = ("baseline", "candidate") if forward else ("candidate", "baseline")
+            load["peak"] = max(load["peak"], load_average())
+            measured, digests = {}, {}
+            for arm in order:
+                elapsed, digest, played = run_once(binaries[arm], seed, opts)
+                measured[arm] = {"cpu": elapsed, "turns": played}
+                digests[arm] = digest
+            pairs.append({
+                "seed": seed,
+                "interleave": interleave,
+                "baseline": measured["baseline"],
+                "candidate": measured["candidate"],
+                "agree": digests["baseline"] == digests["candidate"],
+                "delta_pct": pct(
+                    measured["baseline"]["cpu"] / measured["baseline"]["turns"],
+                    measured["candidate"]["cpu"] / measured["candidate"]["turns"]),
+            })
     load["end"] = load_average()
     load["peak"] = max(load["peak"], load["end"])
     return summarise(pairs, seeds, max(1, interleaves), load)
@@ -849,9 +816,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seeds", type=int, default=GATE_SEEDS,
                         help="first seed; games run on consecutive seeds")
     parser.add_argument("--games", type=int, default=GATE_GAMES)
-    parser.add_argument("--seed-jobs", type=int, default=1,
-                        help="run independent seed pairs concurrently for local profiling "
-                             "(default 1). Each pair still runs one arm at a time.")
     parser.add_argument("--interleaves", type=int, default=GATE_INTERLEAVES,
                         help="how many times each seed's pair is repeated. More "
                              "pairs is the answer to a loaded host, and costs "
@@ -946,13 +910,6 @@ def transcribe(args: argparse.Namespace, shape: dict) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.seed_jobs < 1:
-        raise SystemExit("--seed-jobs must be positive")
-    if args.seed_jobs > 1 and (args.budget is not None or args.ledger_machine
-                               or args.record_ledger or args.ledger_cpu is not None
-                               or args.ledger_turns is not None):
-        raise SystemExit("concurrent seeds compete for CPU. Use --seed-jobs 1 for "
-                         "the budget or absolute ledger")
     if args.turns is None:
         args.turns = 250 if args.workload == "tournament" else DEFAULTS["turns"]
     opts = {name: getattr(args, name) for name in DEFAULTS}
@@ -987,14 +944,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.baseline.resolve() == args.candidate.resolve():
         print("measuring one binary against itself: this reports the noise "
               "floor on this host, not a change")
-    if args.seed_jobs > 1:
-        print(f"Local profile with up to {min(args.seed_jobs, len(seeds))} concurrent "
-              "seed pairs. Confirm timing changes with --seed-jobs 1.")
-    started = time.monotonic()
-    result = compare(args.baseline, args.candidate, seeds, opts, args.interleaves,
-                     args.seed_jobs)
+    result = compare(args.baseline, args.candidate, seeds, opts, args.interleaves)
 
-    elapsed = time.monotonic() - started
     busy_after = civvis_processes()
     world = (f"the site's stock opening world, {opts['turns']}t, a state "
              f"document every frame"
@@ -1007,7 +958,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"seeds {seeds[0]}..{seeds[-1]} ({len(seeds)} games x "
           f"{result['interleaves']} interleave(s) = {len(result['deltas'])} "
           f"pairs), {world}")
-    print(f"  {elapsed:.2f}s wall time for all pairs")
     print(f"  load average {result['load']['start']:.2f} at start, "
           f"{result['load']['peak']:.2f} peak, {result['load']['end']:.2f} at end"
           + (f"; {busy_before}/{busy_after} other CIVVIS process(es) before/after"

@@ -170,43 +170,6 @@ class TheArmsAlternate(unittest.TestCase):
         self.assertEqual(result["interleaves"], 3)
 
 
-class ParallelSeedPairs(unittest.TestCase):
-    def test_processes_keep_seed_order_and_check_both_passes(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            for name in ("base", "cand"):
-                binary = root / name
-                binary.write_text("""#!/usr/bin/env python3
-from pathlib import Path
-import sys
-binary = Path(sys.argv[0])
-seed = sys.argv[sys.argv.index("--seed") + 1]
-assert sys.argv[sys.argv.index("--jobs") + 1] == "1"
-with (binary.parent / seed).open("a") as log:
-    print(binary.name, file=log)
-print("Winner:", binary.name if seed == "8" else "same", "on turn", seed)
-""")
-                binary.chmod(0o755)
-            result = speed_ab.compare(root / "base", root / "cand", [7, 8, 9],
-                                      speed_ab.DEFAULTS, interleaves=2, seed_jobs=3)
-            self.assertEqual(result["mismatched"], [8])
-            self.assertEqual(result["turns"], {"baseline": 48, "candidate": 48})
-            self.assertEqual([p["seed"] for p in result["pairs"]], [7, 8, 9] * 2)
-            self.assertEqual((root / "7").read_text().split(), ["cand", "base", "base", "cand"])
-            self.assertEqual((root / "8").read_text().split(), ["base", "cand", "cand", "base"])
-
-    def test_matching_arms_cannot_hide_drift_between_passes(self):
-        with mock.patch.object(speed_ab, "run_once",
-                               side_effect=[a_run(1.0, 10, digest) for digest in "aabb"]):
-            with self.assertRaisesRegex(SystemExit, "report changed on seed 7 in pass 2"):
-                speed_ab.compare(Path("a"), Path("b"), [7], speed_ab.DEFAULTS, interleaves=2)
-
-    def test_concurrent_measurements_stay_out_of_the_gate_and_ledger(self):
-        for option in (["--budget", "8"], ["--ledger-machine", "test"], ["--record-ledger"]):
-            with self.subTest(option=option), self.assertRaisesRegex(SystemExit, "--seed-jobs 1"):
-                speed_ab.main(["--baseline", "a", "--candidate", "b", "--seed-jobs", "2", *option])
-
-
 class ThePrimaryMetricIsPerCompletedTurn(unittest.TestCase):
     """#2301: whole-game time is cost times length, and only one is overhead.
 
@@ -1092,7 +1055,7 @@ class TheSiteWorkloadPlaysTheSitesWorld(unittest.TestCase):
         that reads three times slower leaves the gate's exit code alone."""
         asked = []
 
-        def fake_compare(baseline, candidate, seeds, opts, interleaves=1, seed_jobs=1):
+        def fake_compare(baseline, candidate, seeds, opts, interleaves=1):
             asked.append(opts.get("workload", "screen"))
             slow = 3.0 if opts.get("workload") == "site" else 1.0
             return a_result([a_pair(seed, 1.0, slow, 100) for seed in seeds])
