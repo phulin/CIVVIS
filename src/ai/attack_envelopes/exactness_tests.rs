@@ -251,30 +251,79 @@ fn control_changes_the_walk_to_a_firing_position_but_not_a_shot_from_it() {
 }
 
 #[test]
-fn moving_an_attacker_only_removes_its_own_bit_in_an_overlap() {
+fn overlapping_counts_follow_movement_removal_and_peace() {
     let (mut g, enemy, _) = board();
     g.relocate(enemy, (2, 8));
-    let mut ids = vec![enemy];
-    for _ in 0..65 {
-        ids.push(g.spawn_test_unit("archer", 1, (2, 8)));
-    }
+    let moved = g.spawn_test_unit("archer", 1, (2, 8));
     let ai = BasicAi::new();
     let first = ai.attack_bounds(&g, 0);
-    let ids_at = |bounds: &AttackBounds, g: &Game, target| {
-        bounds
-            .candidates(g, target)
-            .map(|slot| bounds.enemies[slot].id)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(ids_at(&first, &g, (3, 8)), ids);
-    let moved = ids.remove(64);
+    let near = g.map.tiles.index_of((3, 8)).unwrap();
+    assert_eq!(first.index.players[1].tiles[near], 2);
+    let far = g.map.tiles.index_of((11, 8)).unwrap();
     g.relocate(moved, (12, 8));
     let second = ai.attack_bounds(&g, 0);
-    assert_eq!(ids_at(&second, &g, (3, 8)), ids);
-    assert_eq!(ids_at(&second, &g, (11, 8)), [moved]);
-    assert_eq!(ids_at(&first, &g, (3, 8)).len(), 66);
+    assert_eq!(second.index.players[1].tiles[near], 1);
+    assert_eq!(second.index.players[1].tiles[far], 1);
+    assert_eq!(first.index.players[1].tiles[near], 2);
     g.remove_unit(moved);
     let third = ai.attack_bounds(&g, 0);
-    assert_eq!(ids_at(&third, &g, (3, 8)), ids);
-    assert!(ids_at(&third, &g, (11, 8)).is_empty());
+    assert_eq!(third.index.players[1].tiles[near], 1);
+    assert!(!third.threatens(&g, (11, 8)));
+    g.at_war.clear();
+    let peace = ai.attack_bounds(&g, 0);
+    assert!(peace.index.players[1].tiles.iter().all(|n| *n == 0));
+    assert!(!peace.threatens(&g, (3, 8)));
+}
+
+#[test]
+fn an_unchanged_player_shares_counts_and_a_change_of_owner_moves_them() {
+    let (g, _, _) = board();
+    let disk = |id, owner, origin| AttackBound {
+        id,
+        owner,
+        origin,
+        radius: 2,
+    };
+    let make = |prior: Option<&AttackBounds>, enemies: Vec<AttackBound>| AttackBounds {
+        key: (g.turn, 0, 0),
+        index: ThreatIndex::update(&g, prior, &enemies),
+        enemies,
+    };
+    let a = disk(1, 0, (2, 8));
+    let b = disk(2, 1, (2, 8));
+    let both = make(None, vec![a, b]);
+    let moved = make(Some(&both), vec![disk(1, 0, (9, 8)), b]);
+    assert!(Arc::ptr_eq(
+        &both.index.players[1].tiles,
+        &moved.index.players[1].tiles
+    ));
+    let flipped = make(Some(&moved), vec![disk(1, 1, (9, 8)), b]);
+    let all = make(
+        Some(&flipped),
+        vec![
+            AttackBound {
+                radius: i32::MAX,
+                ..a
+            },
+            b,
+        ],
+    );
+    let gone = make(Some(&all), vec![b]);
+    for bounds in [&both, &moved, &flipped, &all, &gone] {
+        for (i, tile) in g.map.tiles.values().enumerate() {
+            for (owner, row) in bounds.index.players.iter().enumerate() {
+                let expected = bounds
+                    .enemies
+                    .iter()
+                    .filter(|u| u.owner == owner && g.wdist(u.origin, tile.pos) <= u.radius)
+                    .count();
+                let actual = row.everywhere + row.tiles.get(i).copied().unwrap_or(0);
+                assert_eq!(
+                    actual as usize, expected,
+                    "player {owner} at {:?}",
+                    tile.pos
+                );
+            }
+        }
+    }
 }

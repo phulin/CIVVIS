@@ -9,14 +9,19 @@
 //! `report_stale_envelope`) reports a cached answer that disagrees with a
 //! fresh one.
 //!
-//! Moved verbatim out of the `impl BasicAi` block in `ai.rs` (2026-11-05).
-//! Methods the rest of `ai` calls are `pub(super)`, the same reach a private
-//! method of `ai` had; the code is otherwise unchanged.
+//! Retreat and route checks first consult incremental per-player counts.
+//! They only need precise attack searches inside a potential attack disk.
 
 use super::*;
 
+use std::sync::Arc;
+
+/// A unit's current contribution, kept in id order to merge successive
+/// rosters and to preserve the order of damage sums.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct AttackBound {
     pub(super) id: u32,
+    owner: usize,
     pub(super) origin: Pos,
     pub(super) radius: i32,
 }
@@ -27,113 +32,108 @@ pub(super) struct AttackBounds {
     index: ThreatIndex,
 }
 
-/// Tile -> attacking units, in ascending roster order. Each unit owns one
-/// bit in every tile of its disk. Overlapping coverage survives removal.
-/// These disks bound next-turn attacks. Movement and line of sight are
-/// checked separately on the current board before an attack is counted.
+/// A seat only needs rows for players at war with it. Each tile counts
+/// potential attacks, including movement. A zero is conclusive. A positive
+/// count still needs the current board's movement, detection and sight rules.
+#[derive(Clone, Default)]
+struct PlayerCounts {
+    tiles: Arc<Vec<u32>>,
+    // A formation without a safe distance bound counts on every tile.
+    everywhere: u32,
+}
+
 #[derive(Clone)]
 struct ThreatIndex {
-    layout: std::sync::Arc<Vec<u32>>,
+    layout: Arc<Vec<u32>>,
     topology: crate::world::Topology,
-    width: i32,
-    height: i32,
-    words: usize,
-    tiles: Vec<u64>,
+    size: (i32, i32),
+    players: Vec<PlayerCounts>,
+    active: Vec<usize>,
 }
 
 impl ThreatIndex {
     fn matches(&self, g: &Game) -> bool {
         self.topology == g.map.topology
-            && self.width == g.map.width
-            && self.height == g.map.height
-            && std::sync::Arc::ptr_eq(&self.layout, g.map.tiles.slot_layout())
+            && self.size == (g.map.width, g.map.height)
+            && self.players.len() == g.players.len()
+            && Arc::ptr_eq(&self.layout, g.map.tiles.slot_layout())
     }
 
-    fn paint(&mut self, g: &Game, slot: usize, disk: &AttackBound, add: bool) {
-        let bit = 1u64 << (slot % 64);
-        let mut update = |tile: usize| {
-            let word = &mut self.tiles[tile * self.words + slot / 64];
-            if add {
-                *word |= bit;
-            } else {
-                *word &= !bit;
+    fn paint(&mut self, g: &Game, disk: &AttackBound, add: bool) {
+        let counts = &mut self.players[disk.owner];
+        let change = |n: &mut u32| if add { *n += 1 } else { *n -= 1 };
+        if disk.radius as usize >= g.map.tiles.len() {
+            change(&mut counts.everywhere);
+            return;
+        }
+        let tiles = Arc::make_mut(&mut counts.tiles);
+        if tiles.is_empty() {
+            tiles.resize(g.map.tiles.len(), 0);
+        }
+        let mut visit = |pos| {
+            if let Some(tile) = g.map.tiles.index_of(pos) {
+                change(&mut tiles[tile]);
             }
         };
-        // No finite movement bound for a custom zero-cost step or an
-        // escort. Very large disks can cover the entire world as well.
-        if disk.radius as usize >= g.map.tiles.len() {
-            (0..g.map.tiles.len()).for_each(update);
+        // Globe rings are unique. A flat disk can fold over a seam more
+        // than once, so use the deduplicated walk there.
+        if let Some(sphere) = g.map.sphere() {
+            sphere.for_each_disk(disk.origin, disk.radius, visit);
         } else {
-            g.map.for_each_disk(disk.origin, disk.radius, |pos| {
-                if let Some(tile) = g.map.tiles.index_of(pos) {
-                    update(tile);
-                }
-            });
+            g.map
+                .disk(disk.origin, disk.radius)
+                .into_iter()
+                .for_each(&mut visit);
         }
     }
 
     fn update(g: &Game, prior: Option<&AttackBounds>, enemies: &[AttackBound]) -> Self {
-        let words = enemies.len().div_ceil(64);
-        let (mut index, old) = match prior.filter(|p| p.index.words == words && p.index.matches(g))
-        {
+        let (mut index, old) = match prior.filter(|p| p.index.matches(g)) {
             Some(p) => (p.index.clone(), p.enemies.as_slice()),
             None => (
                 Self {
-                    layout: std::sync::Arc::clone(g.map.tiles.slot_layout()),
+                    layout: Arc::clone(g.map.tiles.slot_layout()),
                     topology: g.map.topology,
-                    width: g.map.width,
-                    height: g.map.height,
-                    words,
-                    tiles: vec![0; words * g.map.tiles.len()],
+                    size: (g.map.width, g.map.height),
+                    players: vec![PlayerCounts::default(); g.players.len()],
+                    active: Vec::new(),
                 },
                 &[][..],
             ),
         };
-        // A replacement at the same position with the same radius can
-        // inherit its predecessor's bit. A move erases just that bit on
-        // the old disk and sets it on the new one.
-        for slot in 0..old.len().max(enemies.len()) {
-            let before = old.get(slot);
-            let after = enemies.get(slot);
-            if before
-                .zip(after)
-                .is_some_and(|(a, b)| a.origin == b.origin && a.radius == b.radius)
-            {
-                continue;
+        index.active.clear();
+        let mut previous = old.iter().peekable();
+        for enemy in enemies {
+            if !index.active.contains(&enemy.owner) {
+                index.active.push(enemy.owner);
             }
-            if let Some(disk) = before {
-                index.paint(g, slot, disk, false);
+            while let Some(gone) = previous.next_if(|unit| unit.id < enemy.id) {
+                index.paint(g, gone, false);
             }
-            if let Some(disk) = after {
-                index.paint(g, slot, disk, true);
+            if let Some(before) = previous.next_if(|unit| unit.id == enemy.id) {
+                if before == enemy {
+                    continue;
+                }
+                index.paint(g, before, false);
             }
+            index.paint(g, enemy, true);
+        }
+        for gone in previous {
+            index.paint(g, gone, false);
         }
         index
     }
 }
 
 impl AttackBounds {
-    pub(super) fn candidates(&self, g: &Game, pos: Pos) -> impl Iterator<Item = usize> + '_ {
-        let stride = self.index.words;
-        let words = g
-            .map
-            .tiles
-            .index_of(pos)
-            .map_or(&[][..], |i| &self.index.tiles[i * stride..(i + 1) * stride]);
-        words
-            .iter()
-            .copied()
-            .enumerate()
-            .flat_map(|(word, mut bits)| {
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    Some(word * 64 + bit)
-                })
-            })
+    pub(super) fn threatens(&self, g: &Game, pos: Pos) -> bool {
+        let Some(tile) = g.map.tiles.index_of(pos) else {
+            return false;
+        };
+        self.index.active.iter().any(|&owner| {
+            let counts = &self.index.players[owner];
+            counts.everywhere > 0 || counts.tiles[tile] > 0
+        })
     }
 }
 
@@ -142,14 +142,14 @@ impl BasicAi {
     /// terrain and owner state. As in EnvelopeBoard, that state is stable
     /// within another seat's turn. Own moves can affect detection, patrols
     /// and zones of control, so those are checked on every point query.
-    pub(super) fn attack_bounds(&self, g: &Game, pid: usize) -> std::sync::Arc<AttackBounds> {
+    pub(super) fn attack_bounds(&self, g: &Game, pid: usize) -> Arc<AttackBounds> {
         let key = (g.turn, pid, Self::attack_envelope_fingerprint(g, Some(pid)));
         let mut slot = self.attack_bounds.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bounds) = slot
             .as_ref()
             .filter(|bounds| bounds.key == key && bounds.index.matches(g))
         {
-            return std::sync::Arc::clone(bounds);
+            return Arc::clone(bounds);
         }
         let mut war = WarMemo::new(g, pid);
         let floor = std::cell::LazyCell::new(|| g.attack_step_floor());
@@ -181,16 +181,21 @@ impl BasicAi {
                 } else {
                     (unit.pos, i32::MAX)
                 };
-                Some(AttackBound { id, origin, radius })
+                Some(AttackBound {
+                    id,
+                    owner: unit.owner,
+                    origin,
+                    radius,
+                })
             })
             .collect();
         let index = ThreatIndex::update(g, slot.as_deref(), &enemies);
-        let bounds = std::sync::Arc::new(AttackBounds {
+        let bounds = Arc::new(AttackBounds {
             key,
             enemies,
             index,
         });
-        *slot = Some(std::sync::Arc::clone(&bounds));
+        *slot = Some(Arc::clone(&bounds));
         bounds
     }
 
@@ -201,8 +206,17 @@ impl BasicAi {
         here: Pos,
         bounds: &'a AttackBounds,
     ) -> impl Iterator<Item = u32> + 'a {
-        bounds.candidates(g, here).filter_map(move |slot| {
-            let bound = &bounds.enemies[slot];
+        let enemies = if bounds.threatens(g, here) {
+            bounds.enemies.as_slice()
+        } else {
+            &[]
+        };
+        enemies.iter().filter_map(move |bound| {
+            if bound.radius != i32::MAX
+                && g.wdist_capped(bound.origin, here, bound.radius) > bound.radius
+            {
+                return None;
+            }
             let enemy = &g.units[&bound.id];
             (g.unit_detected_by(enemy, pid) && g.attack_reaches_tile(enemy, here))
                 .then_some(enemy.id)

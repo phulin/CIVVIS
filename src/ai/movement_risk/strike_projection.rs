@@ -49,11 +49,7 @@ pub(super) struct Projections(Rc<Vec<Projection>>, Option<Arc<AttackBounds>>);
 
 impl Projections {
     pub(super) fn retain(&mut self, visible: impl Fn(u32) -> bool) {
-        let old = self.0.len();
         Rc::make_mut(&mut self.0).retain(|row| visible(row.id));
-        if self.0.len() != old {
-            self.1 = None;
-        }
     }
 
     pub(super) fn includes(&self, id: u32) -> bool {
@@ -66,17 +62,19 @@ impl Projections {
         pid: usize,
         pos: Pos,
     ) -> impl Iterator<Item = u32> + 'a {
-        // Unit order and index slots coincide unless detection or the
-        // caller filtered the roster. Filtered frames use the row test.
-        let indexed = self
+        // Filtering a frame can only remove threats. A zero in the
+        // original table remains valid even for a filtered view.
+        let rows = if self
             .1
-            .iter()
-            .flat_map(move |bounds| bounds.candidates(g, pos));
-        let scan = 0..if self.1.is_none() { self.0.len() } else { 0 };
-        indexed.chain(scan).filter_map(move |slot| {
-            let row = &self.0[slot];
-            row.covers(g, pid, pos).then_some(row.id)
-        })
+            .as_ref()
+            .is_some_and(|bounds| !bounds.threatens(g, pos))
+        {
+            &[][..]
+        } else {
+            self.0.as_slice()
+        };
+        rows.iter()
+            .filter_map(move |row| row.covers(g, pid, pos).then_some(row.id))
     }
 
     pub(super) fn damage(&self, g: &Game, pid: usize, uid: u32, pos: Pos) -> IncomingDamage {
@@ -161,8 +159,7 @@ impl MovementReachCache {
             }
             rows.push(row);
         }
-        let indexed =
-            (snapshot.is_none() && rows.len() == bounds.enemies.len()).then(|| Arc::clone(&bounds));
+        let indexed = snapshot.is_none().then(|| Arc::clone(&bounds));
         let table = Projections(Rc::new(rows), indexed);
         if let Some(source) = snapshot {
             self.snapshot = Some((source, table.clone()));
