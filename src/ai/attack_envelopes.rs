@@ -24,6 +24,117 @@ pub(super) struct AttackBound {
 pub(super) struct AttackBounds {
     key: (u32, usize, u64),
     pub(super) enemies: Vec<AttackBound>,
+    index: ThreatIndex,
+}
+
+/// Tile -> attacking units, in ascending roster order. Each unit owns one
+/// bit in every tile of its disk. Overlapping coverage survives removal.
+/// These disks bound next-turn attacks. Movement and line of sight are
+/// checked separately on the current board before an attack is counted.
+#[derive(Clone)]
+struct ThreatIndex {
+    layout: std::sync::Arc<Vec<u32>>,
+    topology: crate::world::Topology,
+    width: i32,
+    height: i32,
+    words: usize,
+    tiles: Vec<u64>,
+}
+
+impl ThreatIndex {
+    fn matches(&self, g: &Game) -> bool {
+        self.topology == g.map.topology
+            && self.width == g.map.width
+            && self.height == g.map.height
+            && std::sync::Arc::ptr_eq(&self.layout, g.map.tiles.slot_layout())
+    }
+
+    fn paint(&mut self, g: &Game, slot: usize, disk: &AttackBound, add: bool) {
+        let bit = 1u64 << (slot % 64);
+        let mut update = |tile: usize| {
+            let word = &mut self.tiles[tile * self.words + slot / 64];
+            if add {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        };
+        // No finite movement bound for a custom zero-cost step or an
+        // escort. Very large disks can cover the entire world as well.
+        if disk.radius as usize >= g.map.tiles.len() {
+            (0..g.map.tiles.len()).for_each(update);
+        } else {
+            g.map.for_each_disk(disk.origin, disk.radius, |pos| {
+                if let Some(tile) = g.map.tiles.index_of(pos) {
+                    update(tile);
+                }
+            });
+        }
+    }
+
+    fn update(g: &Game, prior: Option<&AttackBounds>, enemies: &[AttackBound]) -> Self {
+        let words = enemies.len().div_ceil(64);
+        let (mut index, old) = match prior.filter(|p| p.index.words == words && p.index.matches(g))
+        {
+            Some(p) => (p.index.clone(), p.enemies.as_slice()),
+            None => (
+                Self {
+                    layout: std::sync::Arc::clone(g.map.tiles.slot_layout()),
+                    topology: g.map.topology,
+                    width: g.map.width,
+                    height: g.map.height,
+                    words,
+                    tiles: vec![0; words * g.map.tiles.len()],
+                },
+                &[][..],
+            ),
+        };
+        // A replacement at the same position with the same radius can
+        // inherit its predecessor's bit. A move erases just that bit on
+        // the old disk and sets it on the new one.
+        for slot in 0..old.len().max(enemies.len()) {
+            let before = old.get(slot);
+            let after = enemies.get(slot);
+            if before
+                .zip(after)
+                .is_some_and(|(a, b)| a.origin == b.origin && a.radius == b.radius)
+            {
+                continue;
+            }
+            if let Some(disk) = before {
+                index.paint(g, slot, disk, false);
+            }
+            if let Some(disk) = after {
+                index.paint(g, slot, disk, true);
+            }
+        }
+        index
+    }
+}
+
+impl AttackBounds {
+    pub(super) fn candidates(&self, g: &Game, pos: Pos) -> impl Iterator<Item = usize> + '_ {
+        let stride = self.index.words;
+        let words = g
+            .map
+            .tiles
+            .index_of(pos)
+            .map_or(&[][..], |i| &self.index.tiles[i * stride..(i + 1) * stride]);
+        words
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(word, mut bits)| {
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(word * 64 + bit)
+                })
+            })
+    }
 }
 
 impl BasicAi {
@@ -34,12 +145,15 @@ impl BasicAi {
     pub(super) fn attack_bounds(&self, g: &Game, pid: usize) -> std::sync::Arc<AttackBounds> {
         let key = (g.turn, pid, Self::attack_envelope_fingerprint(g, Some(pid)));
         let mut slot = self.attack_bounds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(bounds) = slot.as_ref().filter(|bounds| bounds.key == key) {
+        if let Some(bounds) = slot
+            .as_ref()
+            .filter(|bounds| bounds.key == key && bounds.index.matches(g))
+        {
             return std::sync::Arc::clone(bounds);
         }
         let mut war = WarMemo::new(g, pid);
         let floor = std::cell::LazyCell::new(|| g.attack_step_floor());
-        let enemies = g
+        let enemies: Vec<_> = g
             .units
             .values()
             .filter_map(|unit| {
@@ -70,7 +184,12 @@ impl BasicAi {
                 Some(AttackBound { id, origin, radius })
             })
             .collect();
-        let bounds = std::sync::Arc::new(AttackBounds { key, enemies });
+        let index = ThreatIndex::update(g, slot.as_deref(), &enemies);
+        let bounds = std::sync::Arc::new(AttackBounds {
+            key,
+            enemies,
+            index,
+        });
         *slot = Some(std::sync::Arc::clone(&bounds));
         bounds
     }
@@ -82,12 +201,8 @@ impl BasicAi {
         here: Pos,
         bounds: &'a AttackBounds,
     ) -> impl Iterator<Item = u32> + 'a {
-        bounds.enemies.iter().filter_map(move |bound| {
-            if bound.radius != i32::MAX
-                && g.wdist_capped(bound.origin, here, bound.radius) > bound.radius
-            {
-                return None;
-            }
+        bounds.candidates(g, here).filter_map(move |slot| {
+            let bound = &bounds.enemies[slot];
             let enemy = &g.units[&bound.id];
             (g.unit_detected_by(enemy, pid) && g.attack_reaches_tile(enemy, here))
                 .then_some(enemy.id)

@@ -213,3 +213,68 @@ fn a_point_query_matches_the_full_table_across_the_seam_and_after_edits() {
     assert_eq!(branch.attack_step_floor(), 1.0);
     check_points(&branch, ours);
 }
+
+#[test]
+fn control_changes_the_walk_to_a_firing_position_but_not_a_shot_from_it() {
+    let (mut g, enemy, guard) = board();
+    g.remove_unit(enemy);
+    g.map.clear_rivers();
+    for tile in g.map.tiles.values_mut() {
+        tile.road = 0;
+        tile.wonder = None;
+    }
+    let archer = g.spawn_test_unit("archer", 1, (2, 8));
+    let ai = BasicAi::new();
+    // From (2, 8) the target at (4, 8) is a direct shot. The farther
+    // target requires a step east onto (3, 8), beside the guard.
+    let mut old = None;
+    for (pos, can_advance) in [((3, 9), false), ((9, 9), true), ((3, 9), false)] {
+        g.relocate(guard, pos);
+        let bounds = ai.attack_bounds(&g, 0);
+        if let Some(previous) = old {
+            assert!(std::sync::Arc::ptr_eq(&previous, &bounds));
+        }
+        let reach = g.attack_reach(archer);
+        for (target, expected) in [((4, 8), true), ((5, 8), can_advance)] {
+            assert_eq!(
+                reach.contains(&target),
+                expected,
+                "guard {pos:?}, shot {target:?}"
+            );
+            assert_eq!(
+                BasicAi::holding_attackers(&g, 0, target, &bounds).any(|u| u == archer),
+                expected
+            );
+        }
+        old = Some(bounds);
+    }
+}
+
+#[test]
+fn moving_an_attacker_only_removes_its_own_bit_in_an_overlap() {
+    let (mut g, enemy, _) = board();
+    g.relocate(enemy, (2, 8));
+    let mut ids = vec![enemy];
+    for _ in 0..65 {
+        ids.push(g.spawn_test_unit("archer", 1, (2, 8)));
+    }
+    let ai = BasicAi::new();
+    let first = ai.attack_bounds(&g, 0);
+    let ids_at = |bounds: &AttackBounds, g: &Game, target| {
+        bounds
+            .candidates(g, target)
+            .map(|slot| bounds.enemies[slot].id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids_at(&first, &g, (3, 8)), ids);
+    let moved = ids.remove(64);
+    g.relocate(moved, (12, 8));
+    let second = ai.attack_bounds(&g, 0);
+    assert_eq!(ids_at(&second, &g, (3, 8)), ids);
+    assert_eq!(ids_at(&second, &g, (11, 8)), [moved]);
+    assert_eq!(ids_at(&first, &g, (3, 8)).len(), 66);
+    g.remove_unit(moved);
+    let third = ai.attack_bounds(&g, 0);
+    assert_eq!(ids_at(&third, &g, (3, 8)), ids);
+    assert!(ids_at(&third, &g, (11, 8)).is_empty());
+}

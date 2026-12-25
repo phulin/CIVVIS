@@ -414,6 +414,11 @@ impl TileGrid {
         Some((row * self.width + col) as usize)
     }
 
+    /// Shared across clones and replaced whenever the tile ordering changes.
+    pub(crate) fn slot_layout(&self) -> &std::sync::Arc<Vec<u32>> {
+        &self.slot
+    }
+
     /// Where a position sits in the tile vector. Callers that keep their own
     /// per-tile table — a visibility sweep's height cache, say — index it by
     /// this, so the table is dense and in the same order as the map itself.
