@@ -7,6 +7,11 @@ use crate::ai::movement_risk::tests::board;
 fn a_distant_read_does_not_flood_and_a_nearby_miss_does() {
     let (mut g, pos) = board();
     let enemy = g.spawn_test_unit("warrior", 1, pos);
+    // On flat ground every tile in the bound can be struck. Make
+    // the first step consume both moves so the outer ring is a miss.
+    for neighbor in g.nbrs(pos) {
+        g.map.tiles.get_mut(&neighbor).unwrap().hills = true;
+    }
     let distant = g
         .wdisk(pos, 5)
         .into_iter()
@@ -27,8 +32,8 @@ fn a_distant_read_does_not_flood_and_a_nearby_miss_does() {
     let miss = g
         .wdisk(center, radius)
         .into_iter()
-        .find(|p| !raw.contains(p))
-        .unwrap();
+        .find(|p| g.wdist(center, *p) == radius && !raw.contains(p))
+        .expect("the warrior cannot cross a hill and strike in one turn");
     let _ = row.covers(&g, 0, miss);
     assert!(row.combined.get().is_some());
 }
