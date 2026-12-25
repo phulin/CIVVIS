@@ -17,7 +17,10 @@ fn a_distant_read_does_not_flood_and_a_nearby_miss_does() {
     let row = &projections.0[0];
     assert_eq!(row.id, enemy);
     assert!(!row.covers(&g, 0, distant));
-    let raw = row.raw.as_ref().unwrap();
+    assert!(row.raw.get().is_none(), "a distant query ran the raw flood");
+    let hit = g.attack_reach(enemy)[0];
+    assert!(row.covers(&g, 0, hit));
+    let raw = row.raw.get().unwrap();
     assert!(row.covers(&g, 0, *raw.iter().next().unwrap()));
     assert!(row.combined.get().is_none());
     let (center, radius) = row.bounds.unwrap();
@@ -93,7 +96,7 @@ fn pending_projections_follow_relocations_and_globe_seams() {
     for center in [other, origin] {
         g.relocate(enemy, center);
         let table = cache.project(&ai, &g, 0);
-        assert!(!Rc::ptr_eq(&pending.0[0], &table.0[0]));
+        assert!(!Rc::ptr_eq(&pending.0, &table.0));
         for (row, id) in table.0.iter().zip([enemy, plane]) {
             assert_eq!(row.id, id);
             let mut expected = g.attack_reach(id);

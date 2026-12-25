@@ -15,7 +15,113 @@
 
 use super::*;
 
+pub(super) struct AttackBound {
+    pub(super) id: u32,
+    pub(super) origin: Pos,
+    pub(super) radius: i32,
+}
+
+pub(super) struct AttackBounds {
+    key: (u32, usize, u64),
+    pub(super) enemies: Vec<AttackBound>,
+}
+
 impl BasicAi {
+    /// Maximum stride and weapon range read the enemy's own supports,
+    /// terrain and owner state. As in EnvelopeBoard, that state is stable
+    /// within another seat's turn. Own moves can affect detection, patrols
+    /// and zones of control, so those are checked on every point query.
+    pub(super) fn attack_bounds(&self, g: &Game, pid: usize) -> std::sync::Arc<AttackBounds> {
+        let key = (g.turn, pid, Self::attack_envelope_fingerprint(g, Some(pid)));
+        let mut slot = self.attack_bounds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bounds) = slot.as_ref().filter(|bounds| bounds.key == key) {
+            return std::sync::Arc::clone(bounds);
+        }
+        let mut war = WarMemo::new(g, pid);
+        let floor = std::cell::LazyCell::new(|| g.attack_step_floor());
+        let enemies = g
+            .units
+            .values()
+            .filter_map(|unit| {
+                if unit.owner == pid || !war.at_war_with(unit.owner) {
+                    return None;
+                }
+                let spec = &g.rules.units[unit.kind];
+                if spec.class != "military"
+                    || !(spec.is_melee_capable() || spec.has_ranged_attack())
+                {
+                    return None;
+                }
+                let id = unit.id;
+                let range = g.unit_attack_range(id).max(1);
+                let (origin, radius) = if spec.domain.as_deref() == Some("air") {
+                    (g.air_operation_origin(id), range)
+                } else if *floor > 0.0 && unit.linked_to.is_none() {
+                    // Each step spends at least the floor and a strike requires
+                    // movement left over, even after an unaffordable first step.
+                    let steps = (g.unit_max_moves(id) / *floor).ceil() as i32;
+                    (
+                        unit.pos,
+                        range.saturating_add(steps.saturating_sub(1).max(0)),
+                    )
+                } else {
+                    (unit.pos, i32::MAX)
+                };
+                Some(AttackBound { id, origin, radius })
+            })
+            .collect();
+        let bounds = std::sync::Arc::new(AttackBounds { key, enemies });
+        *slot = Some(std::sync::Arc::clone(&bounds));
+        bounds
+    }
+
+    /// Keep enemy id order so damage accumulates in the same order as the table.
+    fn holding_attackers<'a>(
+        g: &'a Game,
+        pid: usize,
+        here: Pos,
+        bounds: &'a AttackBounds,
+    ) -> impl Iterator<Item = u32> + 'a {
+        bounds.enemies.iter().filter_map(move |bound| {
+            if bound.radius != i32::MAX
+                && g.wdist_capped(bound.origin, here, bound.radius) > bound.radius
+            {
+                return None;
+            }
+            let enemy = &g.units[&bound.id];
+            (g.unit_detected_by(enemy, pid) && g.attack_reaches_tile(enemy, here))
+                .then_some(enemy.id)
+        })
+    }
+
+    /// Build the full map only once we know we have to compare refuges.
+    /// Preserve the evaluator's deliberately stale snapshot when requested.
+    pub(super) fn holding_damage(&self, g: &Game, pid: usize, uid: u32, here: Pos) -> f64 {
+        if self.envelope_cache_across_own_moves {
+            let table = self.enemy_attack_envelopes(g, pid);
+            return Self::evacuation_incoming_damage(g, pid, uid, here, &table);
+        }
+        let _memo = g.query_memo();
+        let bounds = self.attack_bounds(g, pid);
+        let attackers = Self::holding_attackers(g, pid, here, &bounds);
+        let damage = Self::incoming_damage_from(g, pid, uid, here, attackers).total;
+        if Self::envelope_audit_enabled() {
+            let table = self.enemy_attack_envelopes(g, pid);
+            assert!(
+                Self::holding_attackers(g, pid, here, &bounds).eq(Self::attackers_at(here, &table)),
+                "retreat attackers on turn {} for unit {uid} at {here:?}",
+                g.turn
+            );
+            assert_eq!(
+                damage.to_bits(),
+                Self::evacuation_incoming_damage(g, pid, uid, here, &table).to_bits(),
+                "retreat damage on turn {} for unit {uid} at {here:?}",
+                g.turn
+            );
+        }
+        damage
+    }
+
     /// The next-turn attack envelopes of hostile units the controller can see.
     /// `Game::attack_reach` does the terrain-accurate movement and attack
     /// calculation; this layer decides which combatants count as threats to
@@ -272,7 +378,7 @@ impl BasicAi {
     /// Whether `CIVVIS_ENVELOPE_AUDIT` asked for the reuse audit. Read once:
     /// the check sits in the hottest path in the simulator, and an environment
     /// lookup per reuse would be measuring the instrument.
-    fn envelope_audit_enabled() -> bool {
+    pub(super) fn envelope_audit_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| std::env::var_os("CIVVIS_ENVELOPE_AUDIT").is_some())
     }

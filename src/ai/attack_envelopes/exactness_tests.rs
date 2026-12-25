@@ -163,3 +163,53 @@ fn a_local_change_invalidates_an_unread_entry_before_it_returns() {
     ai.enemy_attack_envelopes(&g, 1);
     assert!(!ai.enemy_envelope_cache.lock().unwrap().contains_key(&enemy));
 }
+
+/// Compare the point query with independent full envelopes, including
+/// who deals the damage and in which order.
+fn check_points(g: &Game, ours: u32) {
+    let ai = BasicAi::new();
+    let full = ai.enemy_attack_envelopes(g, 0);
+    for &pos in g.map.tiles.keys() {
+        let expected = BasicAi::attackers_at(pos, &full).collect::<Vec<_>>();
+        let actual =
+            BasicAi::holding_attackers(g, 0, pos, &ai.attack_bounds(g, 0)).collect::<Vec<_>>();
+        assert_eq!(actual, expected, "attackers at {pos:?}");
+        assert_eq!(
+            ai.holding_damage(g, 0, ours, pos).to_bits(),
+            BasicAi::evacuation_incoming_damage(g, 0, ours, pos, &full).to_bits(),
+            "damage at {pos:?}"
+        );
+    }
+}
+
+#[test]
+fn a_point_query_matches_the_full_table_across_the_seam_and_after_edits() {
+    let (mut g, enemy, ours) = board();
+    g.map.clear_rivers();
+    for tile in g.map.tiles.values_mut() {
+        tile.road = 0;
+        tile.wonder = None;
+    }
+    let start = crate::hex::offset_to_axial(0, 8);
+    g.relocate(enemy, start);
+    g.spawn_test_unit("archer", 1, crate::hex::offset_to_axial(23, 7));
+    g.spawn_test_unit("horseman", 1, crate::hex::offset_to_axial(2, 8));
+    g.spawn_test_unit("catapult", 1, crate::hex::offset_to_axial(20, 8));
+    check_points(&g, ours);
+    let mut branch = g.clone();
+    for col in 0..10 {
+        let pos = crate::hex::offset_to_axial(col, 8);
+        branch.map.tiles.get_mut(&pos).unwrap().road = 5;
+    }
+    assert_eq!(branch.attack_step_floor(), 0.25);
+    assert_eq!(g.attack_step_floor(), 1.0);
+    check_points(&branch, ours);
+    branch.units.get_mut(&enemy).unwrap().zoc_stopped = true;
+    branch.spawn_test_unit("warrior", 0, crate::hex::offset_to_axial(1, 8));
+    check_points(&branch, ours);
+    for tile in branch.map.tiles.values_mut() {
+        tile.road = 0;
+    }
+    assert_eq!(branch.attack_step_floor(), 1.0);
+    check_points(&branch, ours);
+}

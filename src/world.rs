@@ -313,6 +313,8 @@ pub struct TileGrid {
     /// epochs on the two can name different maps, and equal chains cannot
     /// unless the two wrote the same tiles in the same order.
     write_chain: u64,
+    /// Lower bound on road costs through the penultimate write. See `road_cost_floor`.
+    fastest_road: std::sync::OnceLock<f64>,
     /// The most recent writes, each with the chain value just after it, and
     /// `None` for a route that opened the whole map. See
     /// [`TileGrid::writes_since`]. Shared until written, like `tiles`.
@@ -348,6 +350,18 @@ impl NeighborIndices {
     }
 }
 
+/// Movement points per step on a connected route, by destination tier.
+#[inline]
+pub(crate) fn road_cost(road: u8, bridge: bool) -> f64 {
+    match road {
+        5 => 0.25,
+        4 => 0.5,
+        _ if bridge => 0.5,
+        3 => 0.75,
+        _ => 1.0,
+    }
+}
+
 impl TileGrid {
     pub fn new(width: i32, height: i32) -> TileGrid {
         let mut tiles = Vec::with_capacity((width.max(0) * height.max(0)) as usize);
@@ -368,6 +382,7 @@ impl TileGrid {
             slot: std::sync::Arc::new(Vec::new()),
             complete: false,
             write_chain: 0,
+            fastest_road: Default::default(),
             writes: std::sync::Arc::new(Vec::new()),
         };
         grid.rebuild(tiles);
@@ -436,6 +451,13 @@ impl TileGrid {
     #[inline]
     fn note_write(&mut self, at: Option<Pos>) {
         const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+        if at.is_none() {
+            self.fastest_road.take();
+        } else if let Some(&floor) = self.fastest_road.get() {
+            // Fold the previous write before its successor becomes pending.
+            let lower = floor.min(self.last_road_cost());
+            *self.fastest_road.get_mut().unwrap() = lower;
+        }
         self.epoch += 1;
         let tile = at.map_or(u64::MAX, |(q, r)| {
             (u64::from(q as u32) << 32) | u64::from(r as u32)
@@ -526,6 +548,35 @@ impl TileGrid {
 
     pub fn values(&self) -> std::slice::Iter<'_, Tile> {
         self.tiles.iter()
+    }
+
+    /// A road or bridge added since the first read can lower this
+    /// bound. Removing it may leave the bound conservative, which just
+    /// permits additional exact searches. Bulk writes restart the scan.
+    pub(crate) fn road_cost_floor(&self) -> f64 {
+        self.fastest_road
+            .get_or_init(|| self.tiles.iter().map(Self::road_price).fold(1.0, f64::min))
+            .min(self.last_road_cost())
+    }
+
+    // get_mut records a position before handing out the mutable borrow.
+    // Its result is known only at the next read or write.
+    fn last_road_cost(&self) -> f64 {
+        self.writes
+            .last()
+            .and_then(|(_, at)| *at)
+            .and_then(|p| self.get(&p))
+            .map_or(1.0, Self::road_price)
+    }
+
+    fn road_price(tile: &Tile) -> f64 {
+        if tile.road == 0 {
+            return 1.0;
+        }
+        road_cost(
+            tile.road,
+            tile.wonder.as_deref() == Some("golden_gate_bridge"),
+        )
     }
 
     /// Whether this grid and `other` still share one tile allocation, which

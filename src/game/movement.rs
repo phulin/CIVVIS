@@ -400,6 +400,17 @@ impl Game {
         c
     }
 
+    /// Lower bound for a step by any unit. A custom terrain or feature
+    /// discount outside the stock ladder disables distance pruning.
+    pub(crate) fn attack_step_floor(&self) -> f64 {
+        if self.rules.terrains.iter().any(|(_, t)| t.move_cost < 1.0)
+            || self.rules.features.iter().any(|(_, f)| f.move_cost < 0.0)
+        {
+            return 0.0;
+        }
+        self.map.tiles.road_cost_floor()
+    }
+
     pub(super) fn unit_step_cost(&self, uid: u32, from: Pos, to: Pos) -> f64 {
         let unit = &self.units[&uid];
         self.price_step(
@@ -467,15 +478,7 @@ impl Game {
                 || tile.wonder.as_deref() == Some("golden_gate_bridge");
             // The shipped route ladder, per tile: Ancient and Medieval roads
             // cost 1 MP, Industrial 0.75, Modern 0.5, Railroads 0.25.
-            let mut route: f64 = match tile.road {
-                5 => 0.25,
-                4 => 0.5,
-                3 => 0.75,
-                _ => 1.0,
-            };
-            if modern_bridge {
-                route = route.min(0.5);
-            }
+            let route = crate::world::road_cost(tile.road, modern_bridge);
             cost = cost.min(route);
         }
         if terms.religious_flat_movement {

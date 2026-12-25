@@ -53,6 +53,13 @@ fn attack_targets_follow_position_order_across_map_shapes() {
             let expected = ordered_targets(&game, uid);
             assert!(!expected.is_empty(), "{topology:?} {kind}");
             assert_eq!(game.attack_reach(uid), expected, "{topology:?} {kind}");
+            for &target in game.map.tiles.keys() {
+                assert_eq!(
+                    game.attack_reaches_tile(&game.units[&uid], target),
+                    expected.contains(&target),
+                    "{topology:?} {kind} at {target:?}"
+                );
+            }
             game.remove_unit(uid);
         }
     }
