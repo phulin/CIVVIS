@@ -2638,6 +2638,10 @@ pub struct BasicAi {
     /// `RefCell` lets both serial and snapshot tactical planners update only
     /// their own unit's entry without changing the broad movement API.
     unit_memories: RefCell<BTreeMap<u32, UnitMemory>>,
+    /// Cheap exclusions for point queries. Only the outer bounds can be
+    /// reused across own moves, never the actual strikes.
+    attack_bounds:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<attack_envelopes::AttackBounds>>>>,
     /// The last hostile attack envelopes computed, with the exact board they
     /// belong to. `enemy_attack_envelopes` was recomputed for every one of the
     /// seat's units on every turn — one `attack_reach` flow field per visible
@@ -4605,6 +4609,7 @@ impl BasicAi {
             settler_targets: HashMap::new(),
             open_water_navy: false,
             unit_memories: RefCell::new(BTreeMap::new()),
+            attack_bounds: Default::default(),
             attack_envelope_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             enemy_envelope_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             envelope_board: std::sync::Arc::new(std::sync::Mutex::new(None)),

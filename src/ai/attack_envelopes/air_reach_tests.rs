@@ -82,4 +82,11 @@ fn an_air_envelope_is_kept_while_its_base_and_range_stand() {
     let moved = reach_of(&ai.enemy_attack_envelopes(&g, 0));
     assert!(!std::sync::Arc::ptr_eq(&kept, &moved), "the base moved");
     assert_eq!(*moved, EnvelopeReach::from_tiles(g.attack_reach(flier)));
+    let table = ai.enemy_attack_envelopes(&g, 0);
+    for &pos in g.map.tiles.keys() {
+        assert!(
+            BasicAi::holding_attackers(&g, 0, pos, &ai.attack_bounds(&g, 0))
+                .eq(BasicAi::attackers_at(pos, &table))
+        );
+    }
 }

@@ -26,6 +26,23 @@ use crate::shared_sort::SharedSort;
 #[cfg(test)]
 mod gaesatae_tests;
 
+/// No dependency footprint is kept for a point query, so exhausted
+/// arrivals need neither a movement test nor a place in the output.
+struct AttackProbe<F> {
+    hits: F,
+    found: bool,
+}
+
+impl<F: Fn(Pos, f64) -> bool> MovementFloodOutput<f64> for AttackProbe<F> {
+    const NEEDS_MOVEMENT_LEFT: bool = true;
+
+    fn reserve_reached(&mut self, _: usize) {}
+
+    fn push_reached(&mut self, pos: Pos, remaining: f64) {
+        self.found = self.found || (self.hits)(pos, remaining);
+    }
+}
+
 impl Game {
     /// The Gaesatae's matchup compares the printed melee strength of the
     /// two unit types, not the ranged stat or the current effective strength.
@@ -484,6 +501,49 @@ impl Game {
     pub(crate) fn air_operation_origin(&self, uid: u32) -> Pos {
         let unit = &self.units[&uid];
         unit.air_patrol_pos.unwrap_or(unit.pos)
+    }
+
+    /// Single-target version of `attack_reach` for an attacking military
+    /// unit. A stand has to retain movement to strike. Even an unaffordable
+    /// first step leaves none, and control or terrain caps only reduce it.
+    pub(crate) fn attack_reaches_tile(&self, unit: &Unit, target: Pos) -> bool {
+        let uid = unit.id;
+        let spec = &self.rules.units[unit.kind];
+        let range = self.unit_attack_range(uid);
+        if spec.domain.as_deref() == Some("air") {
+            let origin = self.air_operation_origin(uid);
+            return origin != target && self.map.disk_any(origin, range, |p| p == target);
+        }
+        let start = unit.pos;
+        let moves = self.unit_max_moves(uid);
+        if moves <= 0.0 || self.formation_movement_locked_by_zoc(uid) {
+            return false;
+        }
+        let hits = |from: Pos, left: f64| {
+            if left <= 0.0 || from == target {
+                return false;
+            }
+            let distance = self.wdist_capped(from, target, range.max(1));
+            (spec.has_ranged_attack()
+                && distance <= range
+                && !self.unit_is_embarked_at(unit, from)
+                && (!spec.siege || from == start || self.siege_may_attack_after_moving(unit))
+                && self.unit_has_line_of_sight_from(uid, from, target))
+                || (spec.is_melee_capable()
+                    && distance == 1
+                    && self.unit_can_melee_target_domain(uid, target)
+                    && self.unit_can_cross_cliff(uid, from, target)
+                    && (from == start || left >= self.unit_step_cost(uid, from, target)))
+        };
+        if hits(start, moves) {
+            return true;
+        }
+        let mut query = AttackProbe {
+            hits: |pos, left| pos != start && hits(pos, left),
+            found: false,
+        };
+        self.flow_past_into(uid, start, moves, true, &mut query);
+        query.found
     }
 
     /// Every tile this unit could attack on a fresh turn.

@@ -476,46 +476,17 @@ impl BasicAi {
                 .filter(|until| g.turn < *until)
                 .and(memory.danger)
         });
-        let envelopes = self.enemy_attack_envelopes(g, pid);
-        // ★★★★ MOST UNITS ARE OUT OF EVERY ENVELOPE AND WERE PAYING A FULL
-        // EVACUATION PRICE TO FIND OUT. `retreat_step` runs for every military
-        // unit of every seat every turn — 87% of that bill is on city-states
-        // and barbarians (`docs/SIMULATOR_PERFORMANCE.md`, 2026-08-22) — and
-        // on a quiet tile it priced a heal rate, a City Center's ownership and
-        // a suzerain, only to read an incoming pool of `0.0`, conclude "not
-        // lethal" and return. `anything_can_reach` is the same source test
-        // `incoming_damage` performs anyway, asked before the rest is paid
-        // for.
-        //
-        // ⚠ NOT THE ENVELOPE UNION, AND THAT WAS MEASURED. A first version
-        // answered this from `covered_tiles`, one binary search instead of one
-        // per envelope — and building an 800-tile union to answer a single
-        // membership question cost `sample` 1.8% of the main thread against
-        // the 1.2% the skip saves. The union earns its keep across
-        // `safe_healing_step`'s whole-map scan and nowhere else.
-        //
-        // This skips work whose answer was zero, it does not change an answer:
-        // incoming `0.0` is below any live unit's hit points, so `lethal` was
-        // false and with no remembered danger the tile below returns `None` —
-        // which is exactly what an unmapped tile's `?` returns too.
-        if remembered.is_none() && hp > 0 && !Self::anything_can_reach(g, pid, here, &envelopes) {
+        g.map.get(here)?;
+        let incoming = self.holding_damage(g, pid, uid, here);
+        if remembered.is_none() && incoming == 0.0 {
             return None;
         }
-        let holding = Self::evacuation_tile(
-            g,
-            pid,
-            uid,
-            here,
-            remembered.map(|d| d.position),
-            &envelopes,
-        )?;
         // `veterans-withdraw-early`: the pool is lethal to a veteran once it
         // would leave less than the margin the unit keeps in hand.
         // `ranged-hp-reserve` adds to the same margin: an archer reads the pool
         // as lethal while it would still be left standing, and leaves.
         let margin = self.veteran_hp_margin(g, uid) + self.ranged_hp_reserve(g, uid);
-        let lethal =
-            holding.incoming > 0.0 && holding.incoming + f64::from(margin) >= f64::from(hp);
+        let lethal = incoming > 0.0 && incoming + f64::from(margin) >= f64::from(hp);
         if remembered.is_none() && !lethal {
             return None;
         }
@@ -524,7 +495,7 @@ impl BasicAi {
         }
 
         if lethal {
-            let expected_damage = holding.incoming.ceil().clamp(1.0, 100.0) as u32;
+            let expected_damage = incoming.ceil().clamp(1.0, 100.0) as u32;
             let until = g.turn.saturating_add(UNIT_RETREAT_TURNS);
             let mut memories = self.unit_memories.borrow_mut();
             let memory = memories.entry(uid).or_default();
@@ -543,6 +514,7 @@ impl BasicAi {
             .get(&uid)
             .and_then(|memory| memory.danger)
             .map(|danger| danger.position);
+        let envelopes = self.enemy_attack_envelopes(g, pid);
         let holding = Self::evacuation_tile(g, pid, uid, here, danger, &envelopes)?;
         let mut candidates: Vec<EvacuationTile> = g
             .reachable(uid)

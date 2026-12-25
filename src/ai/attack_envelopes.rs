@@ -9,13 +9,248 @@
 //! `report_stale_envelope`) reports a cached answer that disagrees with a
 //! fresh one.
 //!
-//! Moved verbatim out of the `impl BasicAi` block in `ai.rs` (2026-11-05).
-//! Methods the rest of `ai` calls are `pub(super)`, the same reach a private
-//! method of `ai` had; the code is otherwise unchanged.
+//! Retreat and route checks first consult incremental per-player counts.
+//! They only need precise attack searches inside a potential attack disk.
 
 use super::*;
 
+use std::sync::Arc;
+
+/// A unit's current contribution, kept in id order to merge successive
+/// rosters and to preserve the order of damage sums.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AttackBound {
+    pub(super) id: u32,
+    owner: usize,
+    pub(super) origin: Pos,
+    pub(super) radius: i32,
+}
+
+pub(super) struct AttackBounds {
+    key: (u32, usize, u64),
+    pub(super) enemies: Vec<AttackBound>,
+    index: ThreatIndex,
+}
+
+/// A seat only needs rows for players at war with it. Each tile counts
+/// potential attacks, including movement. A zero is conclusive. A positive
+/// count still needs the current board's movement, detection and sight rules.
+#[derive(Clone, Default)]
+struct PlayerCounts {
+    tiles: Arc<Vec<u32>>,
+    // A formation without a safe distance bound counts on every tile.
+    everywhere: u32,
+}
+
+#[derive(Clone)]
+struct ThreatIndex {
+    layout: Arc<Vec<u32>>,
+    topology: crate::world::Topology,
+    size: (i32, i32),
+    players: Vec<PlayerCounts>,
+    active: Vec<usize>,
+}
+
+impl ThreatIndex {
+    fn matches(&self, g: &Game) -> bool {
+        self.topology == g.map.topology
+            && self.size == (g.map.width, g.map.height)
+            && self.players.len() == g.players.len()
+            && Arc::ptr_eq(&self.layout, g.map.tiles.slot_layout())
+    }
+
+    fn paint(&mut self, g: &Game, disk: &AttackBound, add: bool) {
+        let counts = &mut self.players[disk.owner];
+        let change = |n: &mut u32| if add { *n += 1 } else { *n -= 1 };
+        if disk.radius as usize >= g.map.tiles.len() {
+            change(&mut counts.everywhere);
+            return;
+        }
+        let tiles = Arc::make_mut(&mut counts.tiles);
+        if tiles.is_empty() {
+            tiles.resize(g.map.tiles.len(), 0);
+        }
+        let mut visit = |pos| {
+            if let Some(tile) = g.map.tiles.index_of(pos) {
+                change(&mut tiles[tile]);
+            }
+        };
+        // Globe rings are unique. A flat disk can fold over a seam more
+        // than once, so use the deduplicated walk there.
+        if let Some(sphere) = g.map.sphere() {
+            sphere.for_each_disk(disk.origin, disk.radius, visit);
+        } else {
+            g.map
+                .disk(disk.origin, disk.radius)
+                .into_iter()
+                .for_each(&mut visit);
+        }
+    }
+
+    fn update(g: &Game, prior: Option<&AttackBounds>, enemies: &[AttackBound]) -> Self {
+        let (mut index, old) = match prior.filter(|p| p.index.matches(g)) {
+            Some(p) => (p.index.clone(), p.enemies.as_slice()),
+            None => (
+                Self {
+                    layout: Arc::clone(g.map.tiles.slot_layout()),
+                    topology: g.map.topology,
+                    size: (g.map.width, g.map.height),
+                    players: vec![PlayerCounts::default(); g.players.len()],
+                    active: Vec::new(),
+                },
+                &[][..],
+            ),
+        };
+        index.active.clear();
+        let mut previous = old.iter().peekable();
+        for enemy in enemies {
+            if !index.active.contains(&enemy.owner) {
+                index.active.push(enemy.owner);
+            }
+            while let Some(gone) = previous.next_if(|unit| unit.id < enemy.id) {
+                index.paint(g, gone, false);
+            }
+            if let Some(before) = previous.next_if(|unit| unit.id == enemy.id) {
+                if before == enemy {
+                    continue;
+                }
+                index.paint(g, before, false);
+            }
+            index.paint(g, enemy, true);
+        }
+        for gone in previous {
+            index.paint(g, gone, false);
+        }
+        index
+    }
+}
+
+impl AttackBounds {
+    pub(super) fn threatens(&self, g: &Game, pos: Pos) -> bool {
+        let Some(tile) = g.map.tiles.index_of(pos) else {
+            return false;
+        };
+        self.index.active.iter().any(|&owner| {
+            let counts = &self.index.players[owner];
+            counts.everywhere > 0 || counts.tiles[tile] > 0
+        })
+    }
+}
+
 impl BasicAi {
+    /// Maximum stride and weapon range read the enemy's own supports,
+    /// terrain and owner state. As in EnvelopeBoard, that state is stable
+    /// within another seat's turn. Own moves can affect detection, patrols
+    /// and zones of control, so those are checked on every point query.
+    pub(super) fn attack_bounds(&self, g: &Game, pid: usize) -> Arc<AttackBounds> {
+        let key = (g.turn, pid, Self::attack_envelope_fingerprint(g, Some(pid)));
+        let mut slot = self.attack_bounds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bounds) = slot
+            .as_ref()
+            .filter(|bounds| bounds.key == key && bounds.index.matches(g))
+        {
+            return Arc::clone(bounds);
+        }
+        let mut war = WarMemo::new(g, pid);
+        let floor = std::cell::LazyCell::new(|| g.attack_step_floor());
+        let enemies: Vec<_> = g
+            .units
+            .values()
+            .filter_map(|unit| {
+                if unit.owner == pid || !war.at_war_with(unit.owner) {
+                    return None;
+                }
+                let spec = &g.rules.units[unit.kind];
+                if spec.class != "military"
+                    || !(spec.is_melee_capable() || spec.has_ranged_attack())
+                {
+                    return None;
+                }
+                let id = unit.id;
+                let range = g.unit_attack_range(id).max(1);
+                let (origin, radius) = if spec.domain.as_deref() == Some("air") {
+                    (g.air_operation_origin(id), range)
+                } else if *floor > 0.0 && unit.linked_to.is_none() {
+                    // Each step spends at least the floor and a strike requires
+                    // movement left over, even after an unaffordable first step.
+                    let steps = (g.unit_max_moves(id) / *floor).ceil() as i32;
+                    (
+                        unit.pos,
+                        range.saturating_add(steps.saturating_sub(1).max(0)),
+                    )
+                } else {
+                    (unit.pos, i32::MAX)
+                };
+                Some(AttackBound {
+                    id,
+                    owner: unit.owner,
+                    origin,
+                    radius,
+                })
+            })
+            .collect();
+        let index = ThreatIndex::update(g, slot.as_deref(), &enemies);
+        let bounds = Arc::new(AttackBounds {
+            key,
+            enemies,
+            index,
+        });
+        *slot = Some(Arc::clone(&bounds));
+        bounds
+    }
+
+    /// Keep enemy id order so damage accumulates in the same order as the table.
+    fn holding_attackers<'a>(
+        g: &'a Game,
+        pid: usize,
+        here: Pos,
+        bounds: &'a AttackBounds,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let enemies = if bounds.threatens(g, here) {
+            bounds.enemies.as_slice()
+        } else {
+            &[]
+        };
+        enemies.iter().filter_map(move |bound| {
+            if bound.radius != i32::MAX
+                && g.wdist_capped(bound.origin, here, bound.radius) > bound.radius
+            {
+                return None;
+            }
+            let enemy = &g.units[&bound.id];
+            (g.unit_detected_by(enemy, pid) && g.attack_reaches_tile(enemy, here))
+                .then_some(enemy.id)
+        })
+    }
+
+    /// Build the full map only once we know we have to compare refuges.
+    /// Preserve the evaluator's deliberately stale snapshot when requested.
+    pub(super) fn holding_damage(&self, g: &Game, pid: usize, uid: u32, here: Pos) -> f64 {
+        if self.envelope_cache_across_own_moves {
+            let table = self.enemy_attack_envelopes(g, pid);
+            return Self::evacuation_incoming_damage(g, pid, uid, here, &table);
+        }
+        let _memo = g.query_memo();
+        let bounds = self.attack_bounds(g, pid);
+        let attackers = Self::holding_attackers(g, pid, here, &bounds);
+        let damage = Self::incoming_damage_from(g, pid, uid, here, attackers).total;
+        if Self::envelope_audit_enabled() {
+            let table = self.enemy_attack_envelopes(g, pid);
+            assert!(
+                Self::holding_attackers(g, pid, here, &bounds).eq(Self::attackers_at(here, &table)),
+                "retreat attackers on turn {} for unit {uid} at {here:?}",
+                g.turn
+            );
+            assert_eq!(
+                damage.to_bits(),
+                Self::evacuation_incoming_damage(g, pid, uid, here, &table).to_bits(),
+                "retreat damage on turn {} for unit {uid} at {here:?}",
+                g.turn
+            );
+        }
+        damage
+    }
+
     /// The next-turn attack envelopes of hostile units the controller can see.
     /// `Game::attack_reach` does the terrain-accurate movement and attack
     /// calculation; this layer decides which combatants count as threats to
@@ -272,7 +507,7 @@ impl BasicAi {
     /// Whether `CIVVIS_ENVELOPE_AUDIT` asked for the reuse audit. Read once:
     /// the check sits in the hottest path in the simulator, and an environment
     /// lookup per reuse would be measuring the instrument.
-    fn envelope_audit_enabled() -> bool {
+    pub(super) fn envelope_audit_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| std::env::var_os("CIVVIS_ENVELOPE_AUDIT").is_some())
     }

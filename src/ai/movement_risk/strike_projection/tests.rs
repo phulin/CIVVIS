@@ -7,6 +7,11 @@ use crate::ai::movement_risk::tests::board;
 fn a_distant_read_does_not_flood_and_a_nearby_miss_does() {
     let (mut g, pos) = board();
     let enemy = g.spawn_test_unit("warrior", 1, pos);
+    // On flat ground every tile in the bound can be struck. Make
+    // the first step consume both moves so the outer ring is a miss.
+    for neighbor in g.nbrs(pos) {
+        g.map.tiles.get_mut(&neighbor).unwrap().hills = true;
+    }
     let distant = g
         .wdisk(pos, 5)
         .into_iter()
@@ -17,15 +22,18 @@ fn a_distant_read_does_not_flood_and_a_nearby_miss_does() {
     let row = &projections.0[0];
     assert_eq!(row.id, enemy);
     assert!(!row.covers(&g, 0, distant));
-    let raw = row.raw.as_ref().unwrap();
+    assert!(row.raw.get().is_none(), "a distant query ran the raw flood");
+    let hit = g.attack_reach(enemy)[0];
+    assert!(row.covers(&g, 0, hit));
+    let raw = row.raw.get().unwrap();
     assert!(row.covers(&g, 0, *raw.iter().next().unwrap()));
     assert!(row.combined.get().is_none());
     let (center, radius) = row.bounds.unwrap();
     let miss = g
         .wdisk(center, radius)
         .into_iter()
-        .find(|p| !raw.contains(p))
-        .unwrap();
+        .find(|p| g.wdist(center, *p) == radius && !raw.contains(p))
+        .expect("the warrior cannot cross a hill and strike in one turn");
     let _ = row.covers(&g, 0, miss);
     assert!(row.combined.get().is_some());
 }
@@ -93,7 +101,7 @@ fn pending_projections_follow_relocations_and_globe_seams() {
     for center in [other, origin] {
         g.relocate(enemy, center);
         let table = cache.project(&ai, &g, 0);
-        assert!(!Rc::ptr_eq(&pending.0[0], &table.0[0]));
+        assert!(!Rc::ptr_eq(&pending.0, &table.0));
         for (row, id) in table.0.iter().zip([enemy, plane]) {
             assert_eq!(row.id, id);
             let mut expected = g.attack_reach(id);

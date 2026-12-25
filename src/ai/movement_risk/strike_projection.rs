@@ -1,24 +1,31 @@
 //! Evaluate a next-turn strike only when a candidate could need it.
 
 use super::*;
+use crate::ai::attack_envelopes::AttackBounds;
 use crate::ai::IncomingDamage;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-// The thread-local table and each open frame share these projections. A
-// retained raw Arc is both the first answer and the invalidation key.
+// A route can test many tiles. Compute each enemy's raw reach on the
+// first plausible tile and its fresh-turn strikes on the first raw miss.
+#[derive(Clone)]
 struct Projection {
     id: u32,
-    raw: Option<Arc<EnvelopeReach>>,
+    raw: OnceCell<Arc<EnvelopeReach>>,
     bounds: Option<(Pos, i32)>,
     combined: OnceCell<Arc<EnvelopeReach>>,
 }
 
 impl Projection {
+    fn raw(&self, g: &Game) -> &Arc<EnvelopeReach> {
+        self.raw
+            .get_or_init(|| Arc::new(EnvelopeReach::from_tiles(g.attack_reach(self.id))))
+    }
+
     fn complete(&self, g: &Game, pid: usize) -> &EnvelopeReach {
         self.combined.get_or_init(|| {
             EnvelopeReach::including_strikes(
-                self.raw.as_ref(),
+                Some(self.raw(g)),
                 crate::ai::advanced::movement_strike_reach(g, pid, self.id),
             )
         })
@@ -28,24 +35,17 @@ impl Projection {
         if let Some(reach) = self.combined.get() {
             return reach.contains(&pos);
         }
-        // The raw flood can pass through units. A fresh-turn approach
-        // cannot travel farther. Even a stop in enemy control that leaves
-        // movement to attack is in that flood. The sight disk also includes
-        // the attack range from its farthest tile. See envelope_board_change.
         if let Some((origin, radius)) = self.bounds {
             if g.wdist_capped(origin, pos, radius) > radius {
                 return false;
             }
         }
-        if self.raw.as_ref().is_some_and(|reach| reach.contains(&pos)) {
-            return true;
-        }
-        self.complete(g, pid).contains(&pos)
+        self.raw(g).contains(&pos) || self.complete(g, pid).contains(&pos)
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Projections(Rc<Vec<Rc<Projection>>>);
+pub(super) struct Projections(Rc<Vec<Projection>>, Option<Arc<AttackBounds>>);
 
 impl Projections {
     pub(super) fn retain(&mut self, visible: impl Fn(u32) -> bool) {
@@ -62,8 +62,18 @@ impl Projections {
         pid: usize,
         pos: Pos,
     ) -> impl Iterator<Item = u32> + 'a {
-        self.0
-            .iter()
+        // Filtering a frame can only remove threats. A zero in the
+        // original table remains valid even for a filtered view.
+        let rows = if self
+            .1
+            .as_ref()
+            .is_some_and(|bounds| !bounds.threatens(g, pos))
+        {
+            &[][..]
+        } else {
+            self.0.as_slice()
+        };
+        rows.iter()
             .filter_map(move |row| row.covers(g, pid, pos).then_some(row.id))
     }
 
@@ -82,89 +92,80 @@ impl Projections {
 
 #[derive(Default)]
 pub(super) struct MovementReachCache {
-    table: Option<(Arc<AttackEnvelopes>, Projections)>,
-    enemies: BTreeMap<(usize, u32), Rc<Projection>>,
+    table: Option<(Arc<AttackBounds>, u64, Projections)>,
+    snapshot: Option<(Arc<AttackEnvelopes>, Projections)>,
 }
 
 impl MovementReachCache {
     pub(super) fn project(&mut self, ai: &BasicAi, g: &Game, pid: usize) -> Projections {
-        let source = ai.enemy_attack_envelopes(g, pid);
-        if let Some((old, table)) = self.table.as_ref() {
-            if Arc::ptr_eq(old, &source) {
-                if ai.envelope_cache_across_own_moves {
-                    for row in table.0.iter() {
-                        row.complete(g, pid);
-                    }
-                }
+        // Only the bounding disks survive an own move. A materialized
+        // strike still needs the full board key, including our blockers.
+        let _memo = g.query_memo();
+        let snapshot = ai
+            .envelope_cache_across_own_moves
+            .then(|| ai.enemy_attack_envelopes(g, pid));
+        if let (Some(source), Some((old, table))) = (&snapshot, &self.snapshot) {
+            if Arc::ptr_eq(old, source) {
                 return table.clone();
             }
         }
-        if self.enemies.len() > 1024 {
-            self.enemies.clear();
-        }
-        let _memo = g.query_memo();
-        let store = ai
-            .enemy_envelope_cache
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let mut war = crate::ai::WarMemo::new(g, pid);
-        let mut rows = Vec::with_capacity(source.len());
-        // Both rosters are in unit id order. A locked unit can have no raw
-        // reach but still attack on a fresh turn, so walk the whole roster.
-        let mut raw = source.iter().peekable();
-        for unit in g.units.values() {
-            if unit.owner == pid || !war.at_war_with(unit.owner) {
-                continue;
-            }
-            let spec = &g.rules.units[unit.kind];
-            if spec.class != "military"
-                || !(spec.is_melee_capable() || spec.has_ranged_attack())
-                || !g.unit_visible_to(unit.id, pid)
-            {
-                continue;
-            }
-            let id = unit.id;
-            while raw.peek().is_some_and(|(other, _)| *other < id) {
-                raw.next();
-            }
-            let reach = raw
-                .next_if(|(other, _)| *other == id)
-                .map(|(_, reach)| reach);
-            if let Some(reach) = reach {
-                if let Some(hit) = self.enemies.get(&(pid, id)) {
-                    if hit.raw.as_ref().is_some_and(|old| Arc::ptr_eq(old, reach)) {
-                        if ai.envelope_cache_across_own_moves {
-                            hit.complete(g, pid);
-                        }
-                        rows.push(Rc::clone(hit));
-                        continue;
-                    }
+        let bounds = ai.attack_bounds(g, pid);
+        let fingerprint = BasicAi::attack_envelope_fingerprint(g, None);
+        if snapshot.is_none() {
+            if let Some((old, stamp, table)) = &self.table {
+                if Arc::ptr_eq(old, &bounds) && *stamp == fingerprint {
+                    return table.clone();
                 }
             }
-            let bounds = reach.and_then(|reach| {
-                store
-                    .get(&id)
-                    .filter(|entry| Arc::ptr_eq(&entry.reach, reach))
-                    .and_then(|entry| entry.sight)
-            });
-            let row = Rc::new(Projection {
-                id,
-                raw: reach.cloned(),
-                bounds,
+        }
+        let mut rows = Vec::with_capacity(bounds.enemies.len());
+        for enemy in &bounds.enemies {
+            let unit = &g.units[&enemy.id];
+            if !g.unit_detected_by(unit, pid) {
+                continue;
+            }
+            let air = g.rules.units[unit.kind].domain.as_deref() == Some("air");
+            let row = Projection {
+                id: enemy.id,
+                raw: OnceCell::new(),
+                bounds: (enemy.radius != i32::MAX && !air).then_some((enemy.origin, enemy.radius)),
                 combined: OnceCell::new(),
-            });
-            // Preserve the original read time when the evaluator deliberately
-            // shares a snapshot across moves, or there is no trusted bound.
-            if ai.envelope_cache_across_own_moves || bounds.is_none() {
+            };
+            // The evaluator deliberately freezes the first table over
+            // own moves. Take its raw reach and force the union now.
+            if let Some(source) = &snapshot {
+                let reach = source
+                    .binary_search_by_key(&enemy.id, |(id, _)| *id)
+                    .map(|i| Arc::clone(&source[i].1))
+                    .unwrap_or_default();
+                row.raw.set(reach).expect("new row");
+                row.complete(g, pid);
+            } else if row.bounds.is_none() {
                 row.complete(g, pid);
             }
-            if reach.is_some() {
-                self.enemies.insert((pid, id), Rc::clone(&row));
+            if BasicAi::envelope_audit_enabled() && snapshot.is_none() {
+                if let Some((origin, radius)) = row.bounds {
+                    let mut strikes = g.attack_reach(row.id);
+                    strikes.extend(crate::ai::advanced::movement_strike_reach(g, pid, row.id));
+                    assert!(
+                        strikes
+                            .into_iter()
+                            .all(|p| g.wdist_capped(origin, p, radius) <= radius),
+                        "movement bound on turn {} for unit {}",
+                        g.turn,
+                        row.id
+                    );
+                }
             }
             rows.push(row);
         }
-        let table = Projections(Rc::new(rows));
-        self.table = Some((source, table.clone()));
+        let indexed = snapshot.is_none().then(|| Arc::clone(&bounds));
+        let table = Projections(Rc::new(rows), indexed);
+        if let Some(source) = snapshot {
+            self.snapshot = Some((source, table.clone()));
+        } else {
+            self.table = Some((bounds, fingerprint, table.clone()));
+        }
         table
     }
 }
