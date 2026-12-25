@@ -354,6 +354,63 @@ fn movement_risk_finishes_breached_walls_without_waiting_for_three_units() {
 }
 
 #[test]
+fn siege_prices_both_flanks_without_resolving_a_remote_front() {
+    let (mut g, target) = board();
+    let cid = g.found_city_for(1, target, None);
+    g.players[0].explored.insert(target);
+    g.cities.get_mut(&cid).unwrap().wall_hp = 10;
+    let here = g
+        .wdisk(target, 5)
+        .into_iter()
+        .find(|p| g.wdist(*p, target) == 5)
+        .unwrap();
+    let ours = g.spawn_test_unit("swordsman", 0, here);
+    let flank = *g
+        .nbrs(target)
+        .iter()
+        .max_by_key(|p| g.wdist(**p, here))
+        .unwrap();
+    let ally = g.spawn_test_unit("swordsman", 0, flank);
+    g.units.get_mut(&ally).unwrap().moves_left = 0.0;
+    let ai = BasicAi::new();
+    assert_eq!(ai.movement_risk_frame(&g, 0, ours, target).ready, 1);
+
+    let gun = *g
+        .nbrs(flank)
+        .iter()
+        .max_by_key(|p| g.wdist(**p, here))
+        .unwrap();
+    g.spawn_test_unit("machine_gun", 1, gun);
+    g.spawn_test_unit("warrior", 1, g.nbrs(here)[0]);
+    let far = *g
+        .map
+        .tiles
+        .keys()
+        .max_by_key(|p| g.wdist(**p, target).min(g.wdist(**p, here)))
+        .unwrap();
+    let remote = g.spawn_test_unit("warrior", 1, far);
+    let local = ai.movement_risk_frame(&g, 0, ours, target);
+    assert!(!ai
+        .enemy_envelope_cache
+        .lock()
+        .unwrap()
+        .contains_key(&remote));
+    assert_eq!(local.ready, 0, "the gun covers the ally across the city");
+
+    let mut full = BasicAi::new();
+    full.enable_envelope_cache_across_own_moves();
+    let reference = full.movement_risk_frame(&g, 0, ours, target);
+    assert!(reference.envelopes.includes(remote));
+    assert_eq!(local.assault_positions, reference.assault_positions);
+    for pos in g.wdisk(here, 1) {
+        assert_eq!(
+            local.score(&g, 0, ours, pos, 0.5),
+            reference.score(&g, 0, ours, pos, 0.5)
+        );
+    }
+}
+
+#[test]
 fn movement_risk_does_not_recruit_another_groups_units_for_a_siege() {
     let (mut g, target) = board();
     let cid = g.found_city_for(1, target, None);

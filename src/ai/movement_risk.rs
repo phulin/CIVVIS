@@ -107,32 +107,43 @@ impl BasicAi {
                 && (g.players[pid].explored.contains(&target) || g.player_can_see(pid, target))
                 && g.wdist(g.units[&uid].pos, target) <= 6
         });
-        let envelopes = if target_city.is_none() && !self.envelope_cache_across_own_moves {
-            if let Some(unit) = g.units.get(&uid) {
-                MOVEMENT_REACH.with(|slot| {
-                    slot.borrow_mut()
-                        .project_for_disk(self, g, pid, unit.pos, 1, target)
-                })
-            } else {
-                MOVEMENT_REACH.with(|slot| slot.borrow_mut().project(self, g, pid))
+        // The mover prices holding and one step. Assault assignments can be
+        // several steps away, but must be within the city's two-tile fire
+        // radius. Resolve that second disk only for a legal assault square.
+        let mover = g.units.get(&uid).filter(|_| {
+            !self.envelope_cache_across_own_moves
+                && (target_city.is_none() || g.tunnels().is_none())
+        });
+        let envelopes = MOVEMENT_REACH.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            match mover {
+                Some(unit) => cache.project_for_disk(self, g, pid, unit.pos, 1, target),
+                None => cache.project(self, g, pid),
             }
-        } else {
-            MOVEMENT_REACH.with(|slot| slot.borrow_mut().project(self, g, pid))
-        };
+        });
         let mut assault_positions = BTreeSet::new();
         let mut assault_units = BTreeSet::new();
         let mut ready = 0;
         if let Some(cid) = target_city {
             let city = &g.cities[&cid];
+            let assault = std::cell::LazyCell::new(|| {
+                if mover.is_none() {
+                    return envelopes.clone();
+                }
+                MOVEMENT_REACH.with(|slot| {
+                    slot.borrow_mut()
+                        .project_for_disk(self, g, pid, target, 2, target)
+                })
+            });
             let mut options = BTreeMap::new();
             // Reserve distinct legal endpoints. Three units that all need the
             // same gap in a mountain pass are not three simultaneous entrants.
-            for friend in g.units.values() {
-                if friend.owner != pid
-                    || friend.hp < 60
-                    || members.is_some_and(|ids| !ids.contains(&friend.id))
-                    || g.wdist(friend.pos, target) > 6
-                {
+            let owned = g.units.by_owner_arc();
+            for id in members.unwrap_or_else(|| owned.get(pid).map_or(&[], Vec::as_slice)) {
+                let Some(friend) = g.units.get(id) else {
+                    continue;
+                };
+                if friend.owner != pid || friend.hp < 60 || g.wdist(friend.pos, target) > 6 {
                     continue;
                 }
                 let spec = &g.rules.units[friend.kind];
@@ -159,7 +170,7 @@ impl BasicAi {
                         && g.line_of_sight_from(pos, target)
                         && (sea || !g.map.get(pos).is_some_and(|t| g.rules.is_water(t)))
                         && Self::movement_hazard_damage(g, pid, pos) == 0.0
-                        && envelopes.damage(g, pid, friend.id, pos).total * COMBAT_ROLL_MAX
+                        && assault.damage(g, pid, friend.id, pos).total * COMBAT_ROLL_MAX
                             < f64::from(friend.hp - 15)
                     {
                         candidates.push((dist, pos));
