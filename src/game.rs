@@ -5622,7 +5622,7 @@ pub struct Units(
     u64,
     u64,
     [u32; OWNER_SIGHT_EPOCH_SLOTS],
-    std::cell::Cell<Option<(usize, u64, u64, u64)>>,
+    std::cell::Cell<Option<(u64, u64)>>,
 );
 
 impl Default for Units {
@@ -5719,6 +5719,7 @@ impl Units {
         self.7.set(None);
         self.8.set(None);
         self.9 = None;
+        self.14.set(None);
         self.11 = self.11.wrapping_add(1);
         self.10 = self.11;
         self.12 = next_units_sight_gen();
@@ -5735,19 +5736,19 @@ impl Units {
         }
     }
 
-    /// Cache the hostile roster fold across the acting seat's own moves.
-    /// The cache travels with its roster, including on speculative clones.
-    /// A change of war mask, an enemy edit or unchecked access invalidates it.
-    pub(crate) fn hostile_fold(&self, pid: usize, mask: u64, fold: impl FnOnce() -> u64) -> u64 {
-        let version = self.foreign_epoch_for(pid);
-        if let Some((owner, enemies, epoch, hash)) = self.14.get() {
-            if (owner, enemies, epoch) == (pid, mask, version) {
-                return hash;
+    /// Clones share a token until a hostile unit is touched. Allocate the next
+    /// token lazily so a string of writes costs no atomic operations. Tokens
+    /// must be unique across divergent branches, even at equal edit counts.
+    pub(crate) fn hostile_roster_version(&self, mask: u64) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if let Some((owners, version)) = self.14.get() {
+            if owners == mask {
+                return version;
             }
         }
-        let hash = fold();
-        self.14.set(Some((pid, mask, version, hash)));
-        hash
+        let version = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.14.set(Some((mask, version)));
+        version
     }
 
     #[inline]
@@ -5815,6 +5816,14 @@ impl Units {
         };
         let out = f(unit);
         let owner_changed = unit.owner != old_owner;
+        if owner_changed
+            || self
+                .14
+                .get()
+                .is_some_and(|(mask, _)| old_owner < 64 && mask & (1 << old_owner) != 0)
+        {
+            self.14.set(None);
+        }
         if owner_changed {
             self.3 = self.3.wrapping_add(1);
             *self.5.get_mut() = None;
@@ -6044,6 +6053,7 @@ impl Units {
         self.7.set(None);
         self.8.set(None);
         self.9 = None;
+        self.14.set(None);
         self.11 = self.11.wrapping_add(1);
         self.10 = self.11;
         let prev = Arc::make_mut(&mut self.0)
@@ -6071,6 +6081,7 @@ impl Units {
         self.7.set(None);
         self.8.set(None);
         self.9 = None;
+        self.14.set(None);
         self.11 = self.11.wrapping_add(1);
         self.10 = self.11;
         let prev = Arc::make_mut(&mut self.0).remove(id).map(arc_into_unit);

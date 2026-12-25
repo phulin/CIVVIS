@@ -288,7 +288,7 @@ struct HostileBoundsKey {
     board_min_road_bits: u64,
     cities_stamp: u64,
     players_sig: u64,
-    hostile_units_sig: u64,
+    hostile_roster_version: u64,
 }
 
 struct HostileBoundsCacheEntry {
@@ -436,59 +436,6 @@ pub(in crate::ai) fn board_min_road_step_cost(g: &Game, table: &EnvelopeUnitFlag
 }
 
 #[inline]
-fn hostile_units_bound_signature(g: &Game, war_mask: u64, by_owner: &[Vec<u32>]) -> u64 {
-    let mut h = FINGERPRINT_SEED;
-    #[inline(always)]
-    fn mix(mut h: u64, v: u64) -> u64 {
-        h = (h ^ v).wrapping_mul(FINGERPRINT_SEED);
-        h ^ (h >> 29)
-    }
-    let mut m = war_mask;
-    while m != 0 {
-        let owner = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let Some(uids) = by_owner.get(owner) else {
-            continue;
-        };
-        h = mix(h, ((owner as u64) << 32) | (uids.len() as u64));
-        for &uid in uids {
-            let Some(u) = g.units.get(&uid) else {
-                continue;
-            };
-            let w0 = (u64::from(u.id) << 32) | u64::from(u.kind.id());
-            let w1 = (u64::from(u.pos.0 as u32) << 32) | u64::from(u.pos.1 as u32);
-            let w2 = u.bonus_moves.to_bits()
-                ^ ((u.promotions.len() as u64) << 1)
-                ^ u64::from(u.air_patrol)
-                ^ (u64::from(u.linked_to.unwrap_or(u32::MAX)) << 16)
-                ^ (u64::from(u.levied_until) << 48)
-                ^ (u64::from(u.wonder_lore) << 8);
-            h = mix(h, w0);
-            h = mix(h, w1);
-            h = mix(h, w2);
-            if !u.promotions.is_empty() {
-                for p in &u.promotions {
-                    h = mix(h, u64::from(p.id()));
-                }
-            }
-            if let Some((q, r)) = u.air_patrol_pos {
-                h = mix(h, (u64::from(q as u32) << 32) | u64::from(r as u32));
-            }
-            if let Some(lf) = u.levied_from {
-                h = mix(h, (lf as u64).wrapping_add(1));
-            }
-            if let Some(((hq, hr), emb)) = u.host_embarked {
-                h = mix(
-                    h,
-                    (u64::from(hq as u32) << 32) | u64::from(hr as u32) | (u64::from(emb) << 63),
-                );
-            }
-        }
-    }
-    h
-}
-
-#[inline]
 fn hostile_bounds_players_sig(g: &Game, war_mask: u64) -> u64 {
     let mut players_sig: u64 = 0x517c_c1b7_2722_0a95
         ^ (g.active_congress_effects.len() as u64)
@@ -562,7 +509,7 @@ impl ReachRuler {
         if let Some(result) = ThreatCounts::query(g, entry, center, margin, &mut wanted) {
             return result;
         }
-        // Partial boards and unbounded custom movement cannot use tile indices.
+        // Partial boards and off-map origins cannot use tile indices.
         units.iter().any(|e| {
             (e.bound == i32::MAX
                 || self.within(g, e.origin, center, e.bound.saturating_add(margin)))
@@ -580,9 +527,6 @@ fn with_hostile_bounds_entry<R>(
     f: impl FnOnce(&HostileBoundsCacheEntry) -> R,
 ) -> R {
     let players_sig = hostile_bounds_players_sig(g, war_mask);
-    let hostile_units_sig = g.units.hostile_fold(pid, war_mask, || {
-        hostile_units_bound_signature(g, war_mask, &g.units.by_owner_arc())
-    });
     let bkey = HostileBoundsKey {
         rules_ptr: std::sync::Arc::as_ptr(&g.rules) as usize,
         turn: g.turn,
@@ -593,7 +537,7 @@ fn with_hostile_bounds_entry<R>(
         board_min_road_bits: board_min_road.to_bits(),
         cities_stamp: g.cities.location_stamp(),
         players_sig,
-        hostile_units_sig,
+        hostile_roster_version: g.units.hostile_roster_version(war_mask),
     };
     HOSTILE_BOUNDS_CACHE.with(|cell| {
         let mut slots = cell.borrow_mut();

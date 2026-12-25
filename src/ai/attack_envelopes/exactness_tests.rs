@@ -424,26 +424,31 @@ fn a_reach_through_a_tunnel_is_bounded_and_kept_exactly() {
 fn hostile_roster_follows_enemy_edits_and_is_shared_across_own_moves() {
     let (mut g, enemy, ours) = board();
     let mask = 1 << 1;
-    let fingerprint = |g: &Game| hostile_units_bound_signature(g, mask, &g.units.by_owner_arc());
-    let cached = |g: &Game| g.units.hostile_fold(0, mask, || fingerprint(g));
-    let before = cached(&g);
+    let version = |g: &Game| g.units.hostile_roster_version(mask);
+    let before = version(&g);
     g.relocate(ours, (5, 8));
-    assert_eq!(g.units.hostile_fold(0, mask, || panic!("own move")), before);
+    assert_eq!(version(&g), before);
 
     let mut branch = g.clone();
+    assert_eq!(version(&branch), before);
     g.relocate(enemy, (6, 8));
     branch.relocate(enemy, (7, 8));
-    assert_ne!(cached(&g), before);
-    assert_ne!(cached(&g), cached(&branch));
-    for board in [&g, &branch] {
-        assert_eq!(cached(board), fingerprint(board));
-    }
+    let moved = version(&g);
+    assert_ne!(moved, before);
+    assert_ne!(moved, version(&branch));
+    g.relocate(enemy, (8, 8));
+    let again = version(&g);
+    assert_ne!(again, moved, "successive moves by the same enemy");
     g.units.get_mut(&enemy).unwrap().bonus_moves += 1.0;
-    assert_eq!(cached(&g), fingerprint(&g));
-    assert_eq!(g.units.hostile_fold(0, 0, || 17), 17);
-    assert_eq!(cached(&g), fingerprint(&g));
+    let edited = version(&g);
+    assert_ne!(edited, again);
+    assert_ne!(g.units.hostile_roster_version(0), edited);
+    let back = version(&g);
     g.remove_unit(enemy);
-    assert_eq!(cached(&g), fingerprint(&g));
+    let removed = version(&g);
+    assert_ne!(removed, back);
+    g.spawn_test_unit("warrior", 1, (7, 7));
+    assert_ne!(version(&g), removed);
 }
 
 #[test]
