@@ -729,6 +729,7 @@ mod tourism;
 /// `game/trade_routes.rs`.
 mod trade_routes;
 pub use trade_routes::RouteWay;
+mod reach_roster;
 /// The turn: beginning a turn, a city's turn and upkeep, modernizing unit
 /// queues, and fallout damage. See `game/turn.rs`.
 mod turn;
@@ -5623,6 +5624,7 @@ pub struct Units(
     u64,
     [u32; OWNER_SIGHT_EPOCH_SLOTS],
     std::cell::Cell<Option<(u64, u64)>>,
+    std::cell::RefCell<Option<reach_roster::ReachRoster>>,
 );
 
 impl Default for Units {
@@ -5643,6 +5645,7 @@ impl Default for Units {
             next_units_sight_gen(),
             [0; OWNER_SIGHT_EPOCH_SLOTS],
             std::cell::Cell::new(None),
+            std::cell::RefCell::new(None),
         )
     }
 }
@@ -5667,6 +5670,7 @@ impl Clone for Units {
             self.12,
             self.13,
             self.14.clone(),
+            self.15.clone(),
         )
     }
 }
@@ -5690,6 +5694,7 @@ impl Units {
             next_units_sight_gen(),
             [0; OWNER_SIGHT_EPOCH_SLOTS],
             std::cell::Cell::new(None),
+            std::cell::RefCell::new(None),
         )
     }
 
@@ -5710,7 +5715,12 @@ impl Units {
 
     /// Bump all cache epochs before exposing a mutable unit or whole roster.
     #[inline]
-    fn mark_mutated(&mut self) {
+    fn mark_mutated(&mut self, id: Option<u32>) {
+        if let Some(id) = id {
+            self.record_reach_edit(id);
+        } else {
+            *self.15.get_mut() = None;
+        }
         self.2 = self.2.wrapping_add(1);
         self.3 = self.3.wrapping_add(1);
         self.4 = self.4.wrapping_add(1);
@@ -5802,6 +5812,7 @@ impl Units {
         }
         self.1.insert(*id);
         self.2 = self.2.wrapping_add(1);
+        self.record_reach_edit(*id);
         let unit = Arc::make_mut(Arc::make_mut(&mut self.0).get_mut(id)?);
         let old_owner = unit.owner;
         let old_patrol = (unit.air_patrol, unit.air_patrol_pos);
@@ -5984,7 +5995,7 @@ impl Units {
     pub fn get_mut(&mut self, id: &u32) -> Option<&mut Unit> {
         if self.0.contains_key(id) {
             self.1.insert(*id);
-            self.mark_mutated();
+            self.mark_mutated(Some(*id));
         }
         Arc::make_mut(&mut self.0).get_mut(id).map(Arc::make_mut)
     }
@@ -6027,7 +6038,7 @@ impl Units {
     /// deliberately explicit rather than making ordinary reads pay for it.
     pub fn values_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Unit> + ExactSizeIterator {
         self.1.extend(self.0.keys().copied());
-        self.mark_mutated();
+        self.mark_mutated(None);
         Arc::make_mut(&mut self.0).values_mut().map(Arc::make_mut)
     }
 
@@ -6035,7 +6046,7 @@ impl Units {
         &mut self,
     ) -> impl DoubleEndedIterator<Item = (&u32, &mut Unit)> + ExactSizeIterator {
         self.1.extend(self.0.keys().copied());
-        self.mark_mutated();
+        self.mark_mutated(None);
         Arc::make_mut(&mut self.0)
             .iter_mut()
             .map(|(id, unit)| (id, Arc::make_mut(unit)))
@@ -6056,6 +6067,7 @@ impl Units {
         self.14.set(None);
         self.11 = self.11.wrapping_add(1);
         self.10 = self.11;
+        *self.15.get_mut() = None;
         let prev = Arc::make_mut(&mut self.0)
             .insert(id, Arc::new(unit))
             .map(arc_into_unit);
@@ -6084,6 +6096,7 @@ impl Units {
         self.14.set(None);
         self.11 = self.11.wrapping_add(1);
         self.10 = self.11;
+        *self.15.get_mut() = None;
         let prev = Arc::make_mut(&mut self.0).remove(id).map(arc_into_unit);
         if let Some(prev_unit) = prev.as_ref() {
             self.bump_owner_sight(prev_unit.owner);
@@ -6096,7 +6109,7 @@ impl Units {
 
     pub fn clear(&mut self) {
         self.1.extend(self.0.keys().copied());
-        self.mark_mutated();
+        self.mark_mutated(None);
         Arc::make_mut(&mut self.0).clear();
     }
 
@@ -6107,7 +6120,7 @@ impl Units {
         F: FnMut(&u32, &Unit) -> bool,
     {
         self.1.extend(self.0.keys().copied());
-        self.mark_mutated();
+        self.mark_mutated(None);
         Arc::make_mut(&mut self.0).retain(|id, unit| keep(id, unit));
     }
 
@@ -6209,7 +6222,7 @@ impl<'a> IntoIterator for &'a mut Units {
     >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.mark_mutated();
+        self.mark_mutated(None);
         self.1.extend(self.0.keys().copied());
         Arc::make_mut(&mut self.0)
             .iter_mut()
@@ -6259,6 +6272,7 @@ impl FromIterator<(u32, Unit)> for Units {
             next_units_sight_gen(),
             [0; OWNER_SIGHT_EPOCH_SLOTS],
             std::cell::Cell::new(None),
+            std::cell::RefCell::new(None),
         )
     }
 }

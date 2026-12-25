@@ -868,27 +868,9 @@ impl BasicAi {
         envelopes
     }
 
-    /// Everything `attack_reach` reads: every unit's identity, owner, place,
-    /// health, movement and fighting state (an own unit's place matters too —
-    /// its zone of control ends an enemy's move), every city's identity,
-    /// owner and place, the map epoch, and the war ledger. FNV-1a over those
-    /// fields in table order, so equal boards hash equal. `skip_owner` leaves
-    /// one seat's units out — see `envelope_cache_across_own_moves`.
-    ///
-    /// ★★★ A WORD AT A TIME. This is the most-executed loop in the envelope
-    /// machinery — one 150-turn game at the standard shape asks 51,500 times
-    /// and mixes 13,118,014 units doing it — and FNV-1a is defined a *byte* at
-    /// a time, so each of the seven fields per unit cost eight rounds of
-    /// xor-and-multiply: 734 million rounds a game to answer "is this the same
-    /// board". The mix is now the one `vision_key` in `src/game.rs` uses, a
-    /// round per field, which is the shape this repository already trusts for
-    /// the sight cache's keys.
-    ///
-    /// Nothing reads the number. It is compared for equality against the
-    /// previous ask's and thrown away, so the only property that matters is
-    /// that different boards keep giving different values. The units and
-    /// cities each supply a roster fold. Moving a unit leaves the cities'
-    /// answer intact, including on speculative boards.
+    /// Combine map, city, diplomacy and movement state. Each unit contributes
+    /// independently, so a move replaces only that unit's part of the key.
+    /// The evaluator can omit a seat with `skip_owner`.
     pub(crate) fn attack_envelope_fingerprint(g: &Game, skip_owner: Option<usize>) -> u64 {
         Self::attack_envelope_fingerprint_with_belligerence_and_city(
             g,
@@ -965,73 +947,7 @@ impl BasicAi {
     /// The units' part of [`Self::attack_envelope_fingerprint`]: every unit
     /// but `skip_owner`'s, by what an enemy's reach reads of it.
     fn envelope_units_fold(g: &Game, skip_owner: Option<usize>) -> u64 {
-        const LANE1_SEED: u64 = FINGERPRINT_SEED ^ 0x9e37_79b9_7f4a_7c15;
-        const LANE2_SEED: u64 = FINGERPRINT_SEED ^ 0xbf58_476d_1ce4_e5b9;
-        let mut h0 = FINGERPRINT_SEED;
-        let mut h1 = LANE1_SEED;
-        let mut h2 = LANE2_SEED;
-        #[inline(always)]
-        fn mix_lane(mut h: u64, value: u64) -> u64 {
-            h = (h ^ value).wrapping_mul(FINGERPRINT_SEED);
-            h ^ (h >> 29)
-        }
-        #[inline(always)]
-        fn fold_unit(h0: &mut u64, h1: &mut u64, h2: &mut u64, unit: &crate::game::Unit) {
-            // Pack disjoint fields into 3 independent lanes so the 64-bit
-            // multiplies execute in parallel instead of a 3-deep serial chain.
-            // Cast each signed axial coordinate to its own 32-bit half before widening.
-            let w0 = (u64::from(unit.id) << 32) | u64::from(unit.kind.id());
-            let w1 = (u64::from(unit.pos.0 as u32) << 32) | u64::from(unit.pos.1 as u32);
-            // ★★ THE LOCK, THE LINK AND THE PATROL. `formation_movement_locked_by_zoc`
-            // reads these three flags and the linked peer, and a fighter's
-            // patrol refuses entry to the tile it flies over; none of them moves
-            // the unit. The table handed back whole on a key hit must answer for
-            // them as the per-enemy delta (`EnvelopeUnit`) does: a unit locked
-            // in place since the key was taken has an empty flood, and the old
-            // table gave it its whole reach. Found by the outer-table audit on a
-            // production-player gene screen.
-            let patrol = unit.air_patrol.then_some(unit.air_patrol_pos).flatten();
-            // Formation is a byte; pack `owner` in bits 14..30 for ordinary seat counts
-            // so the common case mixes 1 word per lane instead of 4 serial words.
-            let owner_inline = unit.owner < (1 << 16);
-            let owner_bits = if owner_inline {
-                (unit.owner as u64) << 14
-            } else {
-                1u64 << 30
-            };
-            let w2 = u64::from(unit.formation)
-                | (u64::from(unit.zoc_stopped) << 8)
-                | (u64::from(unit.started_turn_in_zoc) << 9)
-                | (u64::from(unit.acted) << 10)
-                | (u64::from(unit.moved) << 11)
-                | (u64::from(unit.linked_to.is_some()) << 12)
-                | (u64::from(patrol.is_some()) << 13)
-                | owner_bits
-                | (u64::from(unit.linked_to.unwrap_or_default()) << 32);
-            *h0 = mix_lane(*h0, w0);
-            *h1 = mix_lane(*h1, w1);
-            *h2 = mix_lane(*h2, w2);
-            if !owner_inline {
-                *h2 = mix_lane(*h2, unit.owner as u64);
-            }
-            if let Some((q, r)) = patrol {
-                *h1 = mix_lane(*h1, (u64::from(q as u32) << 32) | u64::from(r as u32));
-            }
-        }
-        if let Some(skip) = skip_owner {
-            for unit in g.units.values() {
-                if unit.owner != skip {
-                    fold_unit(&mut h0, &mut h1, &mut h2, unit);
-                }
-            }
-        } else {
-            for unit in g.units.values() {
-                fold_unit(&mut h0, &mut h1, &mut h2, unit);
-            }
-        }
-        let mut hash = mix_lane(h0, h1 ^ 0x94d0_49bb_1331_11eb);
-        hash = mix_lane(hash, h2 ^ 0x517c_c1b7_2722_0a95);
-        hash
+        g.units.reach_fold(skip_owner)
     }
 
     /// The tiles a board change must touch before an envelope is worth
@@ -1410,45 +1326,59 @@ impl BasicAi {
                 );
             }
             let mut reuse_ok = prior_from_envelopes && asker.is_some();
-            // Common case: the same unit roster with one or more units moved
-            // or updated. Diff and update `prior.units` in place without
-            // allocating a replacement vector.
-            if prior.units.len() == g.units.len() {
+            // Ordinary movement only touches the IDs that updated the key.
+            // If the history is unavailable, compare the sorted rosters.
+            let edits = prior
+                .units_fold
+                .zip(units_fold)
+                .and_then(|(before, after)| g.units.reach_edits(before, after));
+            let mut update = |was: &mut EnvelopeUnit, unit: &crate::game::Unit| {
+                let now = EnvelopeUnit::of(unit);
+                if *was != now {
+                    if was.owner != now.owner
+                        || was.kind != now.kind
+                        || was.patrol != now.patrol
+                        || Some(now.owner) != asker
+                    {
+                        reuse_ok = false;
+                    }
+                    if was.owner == now.owner
+                        && was.kind == now.kind
+                        && was.patrol.is_none()
+                        && now.patrol.is_none()
+                        && inert(unit)
+                    {
+                        skipped_for = asker;
+                    } else {
+                        touched.push(was.pos);
+                        touched.push(now.pos);
+                        touched.extend(was.patrol);
+                        touched.extend(now.patrol);
+                    }
+                    *was = now;
+                }
+            };
+            if let Some(ids) = edits {
+                for id in ids {
+                    let index = prior
+                        .units
+                        .binary_search_by_key(&id, |(uid, _)| *uid)
+                        .expect("an in-place edit preserves the roster");
+                    update(&mut prior.units[index].1, &g.units[&id]);
+                }
+            } else if prior.units.len() == g.units.len() {
                 let mut mismatch = None;
                 for (index, ((old_id, was), (id, unit))) in
                     prior.units.iter_mut().zip(g.units.iter()).enumerate()
                 {
                     if *old_id != *id {
                         mismatch = Some(index);
-                        reuse_ok = false;
                         break;
                     }
-                    let now = EnvelopeUnit::of(unit);
-                    if *was != now {
-                        if was.owner != now.owner
-                            || was.kind != now.kind
-                            || was.patrol != now.patrol
-                            || Some(now.owner) != asker
-                        {
-                            reuse_ok = false;
-                        }
-                        if was.owner == now.owner
-                            && was.kind == now.kind
-                            && was.patrol.is_none()
-                            && now.patrol.is_none()
-                            && inert(unit)
-                        {
-                            skipped_for = asker;
-                        } else {
-                            touched.push(was.pos);
-                            touched.push(now.pos);
-                            touched.extend(was.patrol);
-                            touched.extend(now.patrol);
-                        }
-                        *was = now;
-                    }
+                    update(was, unit);
                 }
                 if let Some(split) = mismatch {
+                    reuse_ok = false;
                     let tail = prior.units.split_off(split);
                     prior
                         .units
