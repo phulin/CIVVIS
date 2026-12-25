@@ -5622,6 +5622,7 @@ pub struct Units(
     u64,
     u64,
     [u32; OWNER_SIGHT_EPOCH_SLOTS],
+    std::cell::Cell<Option<(usize, u64, u64, u64)>>,
 );
 
 impl Default for Units {
@@ -5641,6 +5642,7 @@ impl Default for Units {
             0,
             next_units_sight_gen(),
             [0; OWNER_SIGHT_EPOCH_SLOTS],
+            std::cell::Cell::new(None),
         )
     }
 }
@@ -5664,6 +5666,7 @@ impl Clone for Units {
             self.11,
             self.12,
             self.13,
+            self.14.clone(),
         )
     }
 }
@@ -5686,6 +5689,7 @@ impl Units {
             0,
             next_units_sight_gen(),
             [0; OWNER_SIGHT_EPOCH_SLOTS],
+            std::cell::Cell::new(None),
         )
     }
 
@@ -5729,6 +5733,21 @@ impl Units {
         } else {
             self.11
         }
+    }
+
+    /// Cache the hostile roster fold across the acting seat's own moves.
+    /// The cache travels with its roster, including on speculative clones.
+    /// A change of war mask, an enemy edit or unchecked access invalidates it.
+    pub(crate) fn hostile_fold(&self, pid: usize, mask: u64, fold: impl FnOnce() -> u64) -> u64 {
+        let version = self.foreign_epoch_for(pid);
+        if let Some((owner, enemies, epoch, hash)) = self.14.get() {
+            if (owner, enemies, epoch) == (pid, mask, version) {
+                return hash;
+            }
+        }
+        let hash = fold();
+        self.14.set(Some((pid, mask, version, hash)));
+        hash
     }
 
     #[inline]
@@ -6228,6 +6247,7 @@ impl FromIterator<(u32, Unit)> for Units {
             0,
             next_units_sight_gen(),
             [0; OWNER_SIGHT_EPOCH_SLOTS],
+            std::cell::Cell::new(None),
         )
     }
 }

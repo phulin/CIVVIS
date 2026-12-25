@@ -419,3 +419,118 @@ fn a_reach_through_a_tunnel_is_bounded_and_kept_exactly() {
     // A reach reads through whoever stands in the way.
     check(&g, true, "the way out held");
 }
+
+#[test]
+fn hostile_roster_follows_enemy_edits_and_is_shared_across_own_moves() {
+    let (mut g, enemy, ours) = board();
+    let mask = 1 << 1;
+    let fingerprint = |g: &Game| hostile_units_bound_signature(g, mask, &g.units.by_owner_arc());
+    let cached = |g: &Game| g.units.hostile_fold(0, mask, || fingerprint(g));
+    let before = cached(&g);
+    g.relocate(ours, (5, 8));
+    assert_eq!(g.units.hostile_fold(0, mask, || panic!("own move")), before);
+
+    let mut branch = g.clone();
+    g.relocate(enemy, (6, 8));
+    branch.relocate(enemy, (7, 8));
+    assert_ne!(cached(&g), before);
+    assert_ne!(cached(&g), cached(&branch));
+    for board in [&g, &branch] {
+        assert_eq!(cached(board), fingerprint(board));
+    }
+    g.units.get_mut(&enemy).unwrap().bonus_moves += 1.0;
+    assert_eq!(cached(&g), fingerprint(&g));
+    assert_eq!(g.units.hostile_fold(0, 0, || 17), 17);
+    assert_eq!(cached(&g), fingerprint(&g));
+    g.remove_unit(enemy);
+    assert_eq!(cached(&g), fingerprint(&g));
+}
+
+#[test]
+fn local_candidates_track_overlaps_seams_and_alternate_boards_in_id_order() {
+    fn verify(g: &Game) {
+        let mut actual = Vec::new();
+        let all: Vec<_> = g
+            .units
+            .values()
+            .filter(|u| u.owner == 1)
+            .filter_map(|u| BasicAi::single_unit_reach_bound(g, u).map(|(p, r)| (u.id, p, r)))
+            .collect();
+        for &center in g.map.tiles.keys() {
+            for margin in [0, 1, 4, 12] {
+                let expected: Vec<_> = all
+                    .iter()
+                    .filter(|(_, p, r)| g.wdist(*p, center) <= r + margin)
+                    .map(|(id, _, _)| *id)
+                    .collect();
+                BasicAi::hostile_disk_candidates(g, 0, center, margin, &mut actual).unwrap();
+                assert_eq!(
+                    actual.iter().map(|e| e.uid).collect::<Vec<_>>(),
+                    expected,
+                    "center {center:?} margin {margin}"
+                );
+                assert_eq!(
+                    BasicAi::any_hostile_combatant_can_reach_disk_cached(g, 0, center, margin),
+                    Some(!expected.is_empty())
+                );
+            }
+        }
+    }
+    for globe in [false, true] {
+        let (mut g, enemy, ours) = board();
+        g.remove_unit(enemy);
+        g.remove_unit(ours);
+        if globe {
+            g.map = crate::world::WorldMap::globe(5);
+        }
+        let positions: Vec<_> = g.map.tiles.keys().copied().collect();
+        let id = g.spawn_test_unit("archer", 1, positions[0]);
+        let other = g.spawn_test_unit("warrior", 1, positions[0]);
+        g.spawn_test_unit("horseman", 1, positions[positions.len() - 1]);
+        verify(&g);
+        let mut moved = g.clone();
+        moved.relocate(id, positions[positions.len() / 2]);
+        moved.units.get_mut(&id).unwrap().bonus_moves += 2.0;
+        verify(&moved);
+        verify(&g);
+        moved.remove_unit(other);
+        verify(&moved);
+        g.at_war.clear();
+        assert_eq!(
+            BasicAi::any_hostile_combatant_can_reach_disk_cached(&g, 0, positions[0], 0),
+            Some(false)
+        );
+    }
+}
+
+#[test]
+fn attack_bounds_exclude_exhausted_stands_but_include_every_real_strike() {
+    let (mut g, warrior, guard) = board();
+    g.map.clear_rivers();
+    let origin = (3, 8);
+    g.relocate(warrior, origin);
+    g.relocate(guard, (10, 8));
+    let archer = g.spawn_test_unit("archer", 1, (5, 8));
+    let horse = g.spawn_test_unit("horseman", 1, (4, 8));
+    let siege = g.spawn_test_unit("catapult", 1, (6, 8));
+    for road in [0, 3, 4, 5] {
+        for tile in g.map.tiles.values_mut() {
+            tile.road = road;
+            tile.wonder = None;
+        }
+        for id in [warrior, archer, horse, siege] {
+            let (p, r) = BasicAi::single_unit_reach_bound(&g, &g.units[&id]).unwrap();
+            if road == 0 && id == warrior {
+                assert_eq!(r, 2);
+            }
+            let mut hits = g.attack_reach(id);
+            hits.extend(crate::ai::advanced::movement_strike_reach(&g, 0, id));
+            for target in hits {
+                assert!(
+                    g.wdist(p, target) <= r,
+                    "unit {id} road {road} missed {target:?}"
+                );
+            }
+        }
+    }
+}

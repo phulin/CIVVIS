@@ -15,6 +15,8 @@
 
 use super::*;
 use std::cell::RefCell;
+mod threat_counts;
+use threat_counts::ThreatCounts;
 
 struct SensitiveScratch {
     gen: u32,
@@ -253,9 +255,9 @@ fn min_road_cost_from_state(has_ggb: bool, max_road: u8) -> f64 {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct HostileBoundEntry {
     uid: u32,
+    owner: u8,
     flags: u8,
     origin: Pos,
-    unit_pos: Pos,
     /// `i32::MAX` means unbounded (non-finite `max_moves`).
     bound: i32,
 }
@@ -294,7 +296,7 @@ struct HostileBoundsCacheEntry {
     rules_weak: std::sync::Weak<crate::rules::Rules>,
     grid: crate::world::TileGridWeak,
     any_stealth_enemy: bool,
-    units: Vec<HostileBoundEntry>,
+    units: std::rc::Rc<Vec<HostileBoundEntry>>,
 }
 
 thread_local! {
@@ -548,24 +550,24 @@ impl ReachRuler {
     fn any_reaching(
         self,
         g: &Game,
-        units: &[HostileBoundEntry],
+        entry: &HostileBoundsCacheEntry,
         center: Pos,
         margin: i32,
         mut wanted: impl FnMut(&HostileBoundEntry) -> bool,
     ) -> bool {
-        match self {
-            Self::Cylinder(width) => units.iter().any(|e| {
-                let limit = e.bound.saturating_add(margin);
-                (e.bound == i32::MAX
-                    || ((e.origin.1 - center.1).abs() <= limit
-                        && crate::hex::wdistance(e.origin, center, width) <= limit))
-                    && wanted(e)
-            }),
-            Self::Globe => units.iter().any(|e| {
-                let limit = e.bound.saturating_add(margin);
-                (e.bound == i32::MAX || self.within(g, e.origin, center, limit)) && wanted(e)
-            }),
+        let units = entry.units.as_slice();
+        if units.is_empty() {
+            return false;
         }
+        if let Some(result) = ThreatCounts::query(g, entry, center, margin, &mut wanted) {
+            return result;
+        }
+        // Partial boards and unbounded custom movement cannot use tile indices.
+        units.iter().any(|e| {
+            (e.bound == i32::MAX
+                || self.within(g, e.origin, center, e.bound.saturating_add(margin)))
+                && wanted(e)
+        })
     }
 }
 
@@ -577,9 +579,10 @@ fn with_hostile_bounds_entry<R>(
     board_min_road: f64,
     f: impl FnOnce(&HostileBoundsCacheEntry) -> R,
 ) -> R {
-    let by_owner = g.units.by_owner_arc();
     let players_sig = hostile_bounds_players_sig(g, war_mask);
-    let hostile_units_sig = hostile_units_bound_signature(g, war_mask, by_owner.as_slice());
+    let hostile_units_sig = g.units.hostile_fold(pid, war_mask, || {
+        hostile_units_bound_signature(g, war_mask, &g.units.by_owner_arc())
+    });
     let bkey = HostileBoundsKey {
         rules_ptr: std::sync::Arc::as_ptr(&g.rules) as usize,
         turn: g.turn,
@@ -613,7 +616,11 @@ fn with_hostile_bounds_entry<R>(
                 if let Some(writes) = g.map.tiles.single_writes_since_state(e.grid.state_id()) {
                     if writes.len() <= 256
                         && writes.iter().all(|&(_, _, pos_opt)| {
-                            pos_opt.is_some_and(|wp| e.units.iter().all(|u| u.unit_pos != wp))
+                            pos_opt.is_some_and(|wp| {
+                                g.unit_ids_at(wp).iter().all(|uid| {
+                                    e.units.binary_search_by_key(uid, |u| u.uid).is_err()
+                                })
+                            })
                         })
                     {
                         e.grid = g.map.tiles.weak_token();
@@ -630,6 +637,7 @@ fn with_hostile_bounds_entry<R>(
             slots[0].as_ref().unwrap()
         } else {
             let _bounds_memo = g.movement_query_memo();
+            let by_owner = g.units.by_owner_arc();
             let uflags = table.flags.as_slice();
             let single_owner = war_mask.is_power_of_two();
             let mut units = Vec::new();
@@ -655,9 +663,9 @@ fn with_hostile_bounds_entry<R>(
                         {
                             units.push(HostileBoundEntry {
                                 uid: unit.id,
+                                owner: owner as u8,
                                 flags,
                                 origin,
-                                unit_pos: unit.pos,
                                 bound,
                             });
                         }
@@ -673,7 +681,7 @@ fn with_hostile_bounds_entry<R>(
                 rules_weak: std::sync::Arc::downgrade(&g.rules),
                 grid: g.map.tiles.weak_token(),
                 any_stealth_enemy: stealth,
-                units,
+                units: std::rc::Rc::new(units),
             });
             slots[0].as_ref().unwrap()
         };
@@ -2284,18 +2292,36 @@ impl BasicAi {
             } else {
                 board_min_road
             };
+            // Both attack and fresh-turn strike floods require movement left
+            // to hit. If even the cheapest path spends the whole budget,
+            // its last stand cannot contribute. Use this only for the exact
+            // quarter-point ladder. Keep the wider bound for custom costs
+            // and for a tunnel step spanning several tiles.
+            let steps = |moves: f64| {
+                let n = (moves / min_step + 1e-9).floor() as i32;
+                if n > 0
+                    && min_non_road == 1.0
+                    && matches!(min_step, 0.25 | 0.5 | 0.75 | 1.0)
+                    && f64::from(n) * min_step == moves
+                    && g.tunnels().is_none()
+                {
+                    n - 1
+                } else {
+                    n
+                }
+            };
             if min_step >= min_non_road {
-                ((max_moves / min_step) + 1e-9).floor() as i32
+                steps(max_moves)
             } else {
                 let start_road = g.map.get(unit.pos).map_or(1, |t| t.road);
                 if start_road == 0 && g.tunnels().is_none() {
                     if max_moves <= min_non_road {
                         0
                     } else {
-                        1 + (((max_moves - min_non_road) / min_step) + 1e-9).floor() as i32
+                        1 + steps(max_moves - min_non_road)
                     }
                 } else {
-                    ((max_moves / min_step) + 1e-9).floor() as i32
+                    steps(max_moves)
                 }
             }
         };
@@ -2353,7 +2379,7 @@ impl BasicAi {
             let board_min_road = board_min_road_step_cost(g, table);
             let any_stealth =
                 with_hostile_bounds_entry(g, pid, war_mask, table, board_min_road, |entry| {
-                    ruler.any_reaching(g, &entry.units, center, disk_radius, |e| {
+                    ruler.any_reaching(g, entry, center, disk_radius, |e| {
                         let on_its_own_base =
                             disk_radius == 0 && (e.flags & ENV_U_AIR) != 0 && e.origin == center;
                         if !on_its_own_base {
@@ -2395,7 +2421,7 @@ impl BasicAi {
             let board_min_road = board_min_road_step_cost(g, table);
             let found =
                 with_hostile_bounds_entry(g, pid, war_mask, table, board_min_road, |entry| {
-                    ruler.any_reaching(g, &entry.units, center, disk_radius, |_| true)
+                    ruler.any_reaching(g, entry, center, disk_radius, |_| true)
                 });
             Some(found)
         })
@@ -2715,7 +2741,7 @@ impl BasicAi {
             if let Some(mask) = bounds_mask {
                 any_stealth_enemy =
                     with_hostile_bounds_entry(g, pid, mask, table, board_min_road, |entry| {
-                        ruler.any_reaching(g, &entry.units, target_pos, 0, |e| {
+                        ruler.any_reaching(g, entry, target_pos, 0, |e| {
                             if (e.flags & ENV_U_AIR) == 0 || e.origin != target_pos {
                                 candidates.push((e.uid, e.flags));
                             }
@@ -2995,7 +3021,7 @@ impl BasicAi {
             let uflags = table.flags.as_slice();
             if let Some(mask) = bounds_mask {
                 with_hostile_bounds_entry(g, pid, mask, table, board_min_road, |entry| {
-                    ruler.any_reaching(g, &entry.units, target_pos, 0, |e| {
+                    ruler.any_reaching(g, entry, target_pos, 0, |e| {
                         if (e.flags & ENV_U_AIR) == 0 || e.origin != target_pos {
                             candidates.push((e.uid, e.flags));
                         }
