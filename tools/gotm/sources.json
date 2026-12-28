@@ -1,0 +1,38 @@
+{
+  "226": {
+    "announcement": "6otm226-announcement.704994",
+    "reports": "6otm226-after-actions-report-aar.705153",
+    "start": {
+      "attachment": "6otm226_mansa_musa-civ6save.782811",
+      "sha256": "b322d8e7443f4b7e3d38d2b76b093a41f89000742076425f35e3304e5898b5af"
+    },
+    "finishes": [
+      {
+        "attachment": "r6otm226-civ6save.785748",
+        "sha256": "852ca58df5b6c9ffab27151eaa465b5f138277c3c1799831600702c898a7479e"
+      },
+      {
+        "attachment": "6otm226_culture-civ6save.785829",
+        "sha256": "5f79f64dc109b3af32320b2857ccf65a6359ae662a61e541c6ab534334ec177e"
+      }
+    ]
+  },
+  "227": {
+    "announcement": "6otm227-announcement.705330",
+    "reports": "6otm227-after-actions-report-aar.705337",
+    "start": {
+      "attachment": "6otm227_ambiorix_science-civ6save.786068",
+      "sha256": "3625042c25e80470535a50474581dc87a73de8ac84d2e4d890adb583f52f82d6"
+    },
+    "finishes": [
+      {
+        "attachment": "r6otm227-civ6save.789666",
+        "sha256": "7ca388ed0f0beffc838a3a1211a3ffed2fc84d49d856bc1731df41cccaad68ab"
+      },
+      {
+        "attachment": "quicksave-civ6save.786548",
+        "sha256": "405a5b091878f2ae9ae01c98814842be239c6e3cd81bfbcc55aae650c0e40ee1"
+      }
+    ]
+  }
+}
