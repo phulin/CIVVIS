@@ -9,11 +9,15 @@ use serde_json::{json, Value};
 use std::io;
 
 fn mirror(tiles: &Value, seat: &Value, cities: &Value) -> LiveMirror {
+    with_units(tiles, seat, cities, &[])
+}
+
+fn with_units(tiles: &Value, seat: &Value, cities: &Value, units: &[Value]) -> LiveMirror {
     let chunk: TilesChunk = serde_json::from_value(tiles.clone()).unwrap();
     let mut snapshot = Snapshot::default();
     snapshot.merge_sweep(&chunk);
     let state: StateSnapshot = serde_json::from_value(json!({
-        "turn":chunk.turn, "seat":seat, "cities":cities
+        "turn":chunk.turn, "seat":seat, "cities":cities,"units":units
     }))
     .unwrap();
     LiveMirror::new(&snapshot, &state, state.seat.players, 1, 500, 0)
@@ -23,7 +27,18 @@ fn main() {
     let input: Value = serde_json::from_reader(io::stdin()).unwrap();
     let seat = &input["seat"];
     let cities = input["cities"].as_array().unwrap();
-    let mut game = mirror(&input["start"], seat, &json!([])).game;
+    // Supply the Settlers through the same public snapshot interface on
+    // revisions where direct unit creation is internal to the library.
+    let settlers: Vec<_> = cities
+        .iter()
+        .filter(|c| c["founded"].is_number())
+        .map(|c| {
+            json!({"id":c["id"], "kind":"UNIT_SETTLER", "x":c["x"], "y":c["y"],
+                        "hp":100, "moves":2, "max_moves":2})
+        })
+        .collect();
+    let opening = with_units(&input["start"], seat, &json!([]), &settlers);
+    let mut game = opening.game;
     let pos = |v: &Value| {
         offset_to_axial(
             v["x"].as_i64().unwrap() as i32,
@@ -37,7 +52,7 @@ fn main() {
         let at = pos(city);
         game.turn = city["appeared"].as_u64().unwrap() as u32;
         if city["founded"].is_number() {
-            let unit = game.spawn_unit("settler", 0, at);
+            let unit = opening.uid_of[&city["id"].as_i64().unwrap()];
             let result = game.apply(0, &Action::FoundCity { unit });
             let present = game.city_at(at).is_some();
             found.push(
